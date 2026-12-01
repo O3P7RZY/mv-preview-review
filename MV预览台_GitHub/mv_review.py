@@ -1,0 +1,495 @@
+import argparse
+import base64
+import json
+import re
+import shutil
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from composition import (SAFE_ID, create_project, number, path_inside, read_manifest,
+                         save_manifest, validate_manifest)
+from library import SOUNDS, Library, build_clip, decoded_audio, frame_index, mime, still_frame
+from renderer import renderer_response
+from review_store import Store, json_text
+
+
+ROOT = Path(__file__).resolve().parent
+STATIC = {"index.html", "editor.css", "editor.js", "composition.html", "composition-player.js",
+          "canvas-layers.js", "renderer-bridge.js"}
+ASSET_ID = re.compile(r"[a-f0-9]{64}\.(?:png|jpe?g|webp)\Z")
+CLIP_ID = re.compile(r"c-[a-f0-9]{20}\Z")
+MAX_IMAGE = 32 * 1024 * 1024
+
+
+def asset_type(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    raise ValueError("请选择 PNG、JPG 或 WebP 图片。")
+
+
+def require_id(value, expression=SAFE_ID):
+    if not isinstance(value, str) or not expression.fullmatch(value):
+        raise ValueError("标识符格式无效。")
+    return value
+
+
+def validated_fields(store, project, values):
+    if values is None:
+        return None
+    if not isinstance(values, dict):
+        raise ValueError("改动需要是对象。")
+    clean = {}
+    for key, value in values.items():
+        if key in ("dx", "dy", "x", "y"):
+            clean[key] = number(value, key, -32768, 32768)
+        elif key in ("scale", "size", "width", "height"):
+            clean[key] = number(value, key, 0.05, 8192 if key != "scale" else 12)
+        elif key in ("start", "end"):
+            clean[key] = number(value, key, -86400, 86400)
+        elif key == "hidden":
+            if not isinstance(value, bool):
+                raise ValueError("隐藏状态无效。")
+            clean[key] = value
+        elif key == "text":
+            if not isinstance(value, str) or len(value) > 4000:
+                raise ValueError("文字最多可填 4000 字。")
+            clean[key] = value
+        elif key == "replacement":
+            if value is None:
+                clean[key] = None
+                continue
+            if not isinstance(value, dict):
+                raise ValueError("图片信息无效。")
+            name = str(value.get("name", ""))[:240]
+            identifier = require_id(value.get("id"), ASSET_ID)
+            path = store.directory / "assets" / project / identifier
+            if not path.is_file():
+                raise ValueError("未找到替换图片，请重新选择。")
+            clean[key] = {"id": identifier, "name": name, "path": str(path)}
+        else:
+            raise ValueError("未知改动字段。")
+    return clean
+
+
+def local_picker(audio=False):
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        if audio:
+            return filedialog.askopenfilename(parent=root, title="选择本地音频",
+                                              filetypes=[("音频文件", tuple("*" + kind for kind in sorted(SOUNDS))),
+                                                         ("所有文件", "*.*")])
+        return filedialog.askdirectory(parent=root, mustexist=True, title="选择素材或版本文件夹")
+    finally:
+        root.destroy()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def __init__(self, *args, library, **kwargs):
+        self.library = library
+        self.store = library.store
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, format, *args):
+        return
+
+    def response(self, code, content_type, size, headers=()):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for name, value in headers:
+            self.send_header(name, str(value))
+        self.end_headers()
+
+    def content(self, data, content_type, code=200):
+        self.response(code, content_type, len(data))
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def json(self, data, code=200):
+        self.content(json_text(data).encode("utf-8"), "application/json; charset=utf-8", code)
+
+    def file(self, path):
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            first, last = 0, size - 1
+            headers = [("Accept-Ranges", "bytes")]
+            request_range = self.headers.get("Range")
+            if request_range:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", request_range)
+                if match and (match[1] or match[2]):
+                    if match[1]:
+                        first = int(match[1])
+                        last = min(last, int(match[2])) if match[2] else last
+                    else:
+                        first = max(0, size - int(match[2]))
+                else:
+                    first = size
+                if not first <= last < size:
+                    self.response(416, mime(path), 0, headers + [("Content-Range", f"bytes */{size}")])
+                    return
+                headers.append(("Content-Range", f"bytes {first}-{last}/{size}"))
+            remaining = max(0, last - first + 1)
+            self.response(206 if request_range else 200, mime(path), remaining, headers)
+            if self.command == "HEAD":
+                return
+            stream.seek(first)
+            while remaining:
+                chunk = stream.read(min(remaining, 256 * 1024))
+                if not chunk:
+                    self.close_connection = True
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def body(self, maximum):
+        count = int(self.headers.get("Content-Length", "0"))
+        if not 0 < count <= maximum:
+            self.close_connection = True
+            raise ValueError("提交的内容为空或超过大小上限。")
+        return self.rfile.read(count)
+
+    def object(self):
+        data = json.loads(self.body(3 * 1024 * 1024))
+        if not isinstance(data, dict):
+            raise ValueError("提交的内容需要是对象。")
+        return data
+
+    def project(self, identifier):
+        project = self.library.project(identifier)
+        if project is None:
+            raise FileNotFoundError
+        return project
+
+    def dispatch(self):
+        expected = f"127.0.0.1:{self.server.server_port}"
+        if self.headers.get("Host") != expected:
+            self.close_connection = True
+            self.json({"error": "请用预览台提供的本机地址打开。"}, 403)
+            return
+        parsed = urlsplit(self.path)
+        segments = unquote(parsed.path).strip("/").split("/")
+        query = parse_qs(parsed.query)
+        try:
+            if self.command == "POST":
+                if self.headers.get("Origin") != "http://" + expected:
+                    self.close_connection = True
+                    self.json({"error": "来源不匹配。"}, 403)
+                    return
+                self.post(segments, query)
+            else:
+                self.get(segments, query)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except FileNotFoundError as exc:
+            self.json({"error": "路径不存在或文件已移走。" if len(exc.args) < 2 else f"找不到文件：{exc.filename}"}, 404)
+        except (ValueError, TypeError, OverflowError, sqlite3.IntegrityError, OSError) as exc:
+            self.json({"error": str(exc)}, 400)
+
+    do_GET = dispatch
+    do_HEAD = dispatch
+    do_POST = dispatch
+
+    def get(self, parts, query):
+        if parts == ["health"]:
+            return self.json({"app": "mv-review", "location": str(ROOT),
+                              "entry": str(ROOT / "mv_review.py"),
+                              "skill": str(ROOT / "mv-preview-review" / "SKILL.md"),
+                              "dataDirectory": str(self.store.directory)})
+        if parts == ["__ping"]:
+            return self.json({"app": "mv-review"})
+        if len(parts) == 1 and (parts[0] in STATIC or not parts[0]):
+            return self.file(ROOT / (parts[0] or "index.html"))
+        if parts == ["api", "projects"]:
+            projects = [{"id": project["id"], "name": project["name"], "fps": project["fps"],
+                         "renderer": project.get("alias") if project.get("entry") else None,
+                         "composition": bool(project.get("manifest")),
+                         "root": project.get("root"), "manifest": project.get("manifest")}
+                        for project in self.library.projects()]
+            return self.json(projects)
+        if len(parts) >= 3 and parts[0] == "api":
+            project = self.project(parts[1])
+            kind = parts[2]
+            if kind == "library":
+                return self.json({**self.library.scan(project), "watch": self.library.watches(project)})
+            if kind == "state":
+                return self.json(self.store.read(project["id"]))
+            if kind == "audio":
+                tracks = self.library.audio_options(project)
+                auto = self.library.soundtrack(project, automatic=True) if project.get("manifest") else None
+                return self.json({"choice": self.store.audio_choice(project["id"]),
+                                  "paths": tracks, "automatic": str(auto[0]) if auto else None})
+            if kind == "composition" and project.get("manifest"):
+                return self.json(read_manifest(project))
+            if kind == "index" and len(parts) == 4:
+                clip = self.library.clip(project, parts[3])
+                if clip is None:
+                    raise FileNotFoundError
+                return self.json(frame_index(clip["path"], clip["stamp"]))
+            if kind == "frame" and len(parts) == 5:
+                clip = self.library.clip(project, parts[3])
+                if clip is None:
+                    raise FileNotFoundError
+                return self.content(still_frame(clip["path"], clip["stamp"], int(parts[4])), "image/png")
+        if len(parts) == 3 and parts[0] == "asset":
+            project = self.project(parts[1])
+            path = self.store.directory / "assets" / project["id"] / require_id(parts[2], ASSET_ID)
+            return self.file(path)
+        if len(parts) == 3 and parts[0] == "media":
+            project = self.project(parts[1])
+            clip = self.library.clip(project, parts[2])
+            if clip is not None:
+                return self.file(Path(clip["path"]))
+        if len(parts) == 3 and parts[0] == "material":
+            project = self.project(parts[1])
+            layer = next((layer for layer in read_manifest(project)["layers"] if layer["id"] == parts[2]), None)
+            if layer and layer.get("src"):
+                return self.file(path_inside(Path(project["root"]), layer["src"]))
+        if len(parts) == 2 and parts[0] == "sound":
+            project = self.project(parts[1])
+            declared = query.get("declared", [None])[0]
+            sound = self.library.soundtrack(project, declared)
+            if not sound:
+                return self.content(b"", "application/octet-stream", 204)
+            file, data = sound
+            if file.suffix.lower() not in SOUNDS:
+                raise FileNotFoundError
+            return self.serve_sound(file, data)
+        if len(parts) == 3 and parts[0] == "material-audio":
+            project = self.project(parts[1])
+            if project.get("manifest"):
+                layer = next((item for item in read_manifest(project)["layers"] if item["id"] == parts[2]), None)
+                if layer and layer["kind"] == "audio":
+                    return self.serve_sound(path_inside(Path(project["root"]), layer["src"]), None)
+        if len(parts) >= 3 and parts[0] in ("source", "source-audio"):
+            project = self.project(parts[1])
+            if project.get("entry"):
+                path, data = self.library.source(project, "/".join(parts[2:]))
+                if parts[0] == "source-audio":
+                    if path.suffix.lower() not in SOUNDS:
+                        raise FileNotFoundError
+                    return self.serve_sound(path, data)
+                if len(parts) == 4 and parts[2] == project["alias"] and path.name in {
+                        "MV渲染器.html", "app.js", "gfx.js", "neon_sub.js", "neon_p5.js"}:
+                    raw = data.decode("utf-8-sig") if data is not None else path.read_text(encoding="utf-8-sig")
+                    output = renderer_response(path.name, raw)
+                    return self.content(output.encode("utf-8"), mime(path))
+                if data is not None:
+                    return self.content(data, mime(path))
+                return self.file(path)
+        raise FileNotFoundError
+
+    def serve_sound(self, path, data):
+        if path.suffix.lower() == ".flac" or not shutil.which("ffmpeg"):
+            return self.content(data, mime(path)) if data is not None else self.file(path)
+        return self.file(decoded_audio(self.store, path, data))
+
+    def post(self, parts, query):
+        if parts in (["api", "pick-directory"], ["api", "pick-audio"]):
+            self.object()
+            return self.json({"path": local_picker(audio=parts[-1] == "pick-audio")})
+        if parts == ["api", "create"]:
+            body = self.object()
+            with self.library.lock:
+                data = create_project(self.library, body.get("name", ""), body["folder"], body.get("files", []),
+                                      body.get("fps", 30), body.get("width", 1920), body.get("height", 1080))
+            return self.json(data)
+        if len(parts) != 3 or parts[0] != "api":
+            raise FileNotFoundError
+        identifier = self.project(parts[1])["id"]
+        kind = parts[2]
+        if kind == "upload":
+            data = self.body(MAX_IMAGE)
+            path = self.store.save_asset(identifier, data, asset_type(data))
+            return self.json({"id": path.name, "path": str(path), "name": query.get("name", [path.name])[0][:240]})
+        body = self.object()
+        if kind == "audio":
+            mode = body.get("mode")
+            if mode not in ("auto", "file", "mute"):
+                raise ValueError("请选择音频模式。")
+            path = None
+            if mode == "file":
+                supplied = body.get("path")
+                if not isinstance(supplied, str) or not supplied.strip():
+                    raise ValueError("请选择本地音频文件。")
+                file = Path(supplied).expanduser().resolve(strict=True)
+                if not file.is_file() or file.suffix.lower() not in SOUNDS:
+                    raise ValueError("请选择 WAV、FLAC、MP3、M4A 等音频文件。")
+                if file.suffix.lower() != ".flac" and shutil.which("ffmpeg"):
+                    decoded_audio(self.store, file, None)
+                path = str(file)
+            choice = {"mode": mode, "path": path}
+            self.store.set_audio(identifier, choice)
+            return self.json(choice)
+        if kind == "watch":
+            folder = Path(body["folder"]).expanduser().resolve(strict=True)
+            if not folder.is_dir():
+                raise ValueError("请选择文件夹。")
+            self.store.add_watch(identifier, folder)
+            return self.json({"path": str(folder)})
+        if kind == "edit":
+            scope, target = body.get("scope"), body.get("key")
+            if scope != "timeline":
+                require_id(scope, CLIP_ID)
+            if not isinstance(target, str) or not 1 <= len(target) <= 1500:
+                raise ValueError("图层标识无效。")
+            fields = validated_fields(self.store, identifier, body.get("fields"))
+            edited = self.store.edit(identifier, scope, target, fields, body["target"], body["focus"])
+            return self.json({"edit": edited})
+        if kind in ("focus", "handoff"):
+            focus = body.get("focus")
+            if not isinstance(focus, dict):
+                raise ValueError("交接数据有误。")
+            if kind == "handoff" and body.get("image"):
+                data = base64.b64decode(body["image"], validate=True)
+                if len(data) > 2 * 1024 * 1024 or asset_type(data) != ".jpg":
+                    raise ValueError("交接截图格式有误。")
+                path = self.store.save_asset(identifier, data, ".jpg", "frames")
+                focus = {**focus, "screenshot": str(path)}
+            self.store.focus(identifier, focus, handoff=(kind == "handoff"))
+            return self.json(self.store.read(identifier))
+        raise FileNotFoundError
+
+
+def print_json(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def read_state(library, identifier, after):
+    state = library.store.read(identifier, after)
+    project = library.project(state["project"])
+    if project:
+        state["name"] = project["name"]
+        state["assetRoot"] = project["root"]
+        state["manifest"] = project.get("manifest")
+        state["renderer"] = str(Path(project["root"]) / project["entry"] / "MV渲染器.html") if project.get("entry") else None
+    return state
+
+
+def serve(library, port, open_browser):
+    with ThreadingHTTPServer(("127.0.0.1", port), partial(Handler, library=library)) as server:
+        address = f"http://127.0.0.1:{server.server_port}/"
+        print(f"MV 预览台  {address}", flush=True)
+        if open_browser:
+            webbrowser.open(address)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="MV 预览台与 Agent 交接")
+    parser.add_argument("--data", type=Path, default=ROOT / "data", help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("serve")
+    run.add_argument("--port", type=int, default=8877)
+    run.add_argument("--open", action="store_true")
+    commands.add_parser("projects")
+    create = commands.add_parser("create")
+    create.add_argument("--project")
+    create.add_argument("--name", required=True)
+    create.add_argument("--assets", required=True)
+    create.add_argument("--file", action="append", default=[])
+    create.add_argument("--timeline", type=Path)
+    create.add_argument("--fps", type=float, default=30)
+    create.add_argument("--width", type=int, default=1920)
+    create.add_argument("--height", type=int, default=1080)
+    for name in ("status", "watch"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--project", required=name == "watch")
+        sub.add_argument("--after", type=int, required=name == "watch")
+        if name == "watch":
+            sub.add_argument("--wait", type=float, default=35)
+    publish = commands.add_parser("publish")
+    publish.add_argument("--project", required=True)
+    files = publish.add_mutually_exclusive_group(required=True)
+    files.add_argument("--file")
+    files.add_argument("--timeline", type=Path)
+    publish.add_argument("--label")
+    publish.add_argument("--start", type=float)
+    publish.add_argument("--note", default="")
+    args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    library = Library(ROOT / "projects.json", Store(args.data))
+    try:
+        if args.command == "serve":
+            if args.open and args.port:
+                url = f"http://127.0.0.1:{args.port}/"
+                try:
+                    with urllib.request.urlopen(url + "health", timeout=1) as response:
+                        meta = json.load(response)
+                    if meta.get("app") == "mv-review" and meta.get("location") == str(ROOT):
+                        webbrowser.open(url)
+                        return 0
+                except (OSError, ValueError):
+                    pass
+            serve(library, args.port, args.open)
+        elif args.command == "projects":
+            print_json(library.projects())
+        elif args.command == "create":
+            raw = json.loads(args.timeline.read_text(encoding="utf-8-sig")) if args.timeline else None
+            print_json(create_project(library, args.name, args.assets, args.file, args.fps, args.width, args.height,
+                                      raw=raw, identifier=args.project))
+        else:
+            project = library.project(args.project)
+            if args.project and project is None:
+                raise ValueError("找不到工程，请运行 projects 查看工程 ID。")
+            if args.command == "status":
+                print_json(read_state(library, args.project, args.after))
+            elif args.command == "watch":
+                end = time.monotonic() + number(args.wait, "等待秒数", 0, 55)
+                while True:
+                    state = read_state(library, args.project, args.after)
+                    if state["events"] or time.monotonic() >= end:
+                        print_json(state)
+                        break
+                    time.sleep(min(0.4, max(0, end - time.monotonic())))
+            else:
+                if args.file:
+                    start = number(args.start, "项目时间", -86400, 86400) if args.start is not None else None
+                    clip = build_clip(args.file, args.label, start, args.note, published=True)
+                    if shutil.which("ffmpeg"):
+                        frame_index(clip["path"], clip["stamp"])
+                    library.store.publish(args.project, clip)
+                    print_json(clip)
+                else:
+                    if not project.get("manifest"):
+                        raise ValueError("此版使用原生渲染器。可以发布已渲染的视频片段。")
+                    raw = json.loads(args.timeline.read_text(encoding="utf-8-sig"))
+                    data = validate_manifest(Path(project["root"]), raw)
+                    target = Path(project["manifest"])
+                    save_manifest(library.store, target, data)
+                    published = {"mode": "timeline", "path": str(target), "label": args.label, "note": args.note}
+                    library.store.record_version(args.project, published)
+                    print_json(published)
+        return 0
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print_json({"error": str(exc)})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

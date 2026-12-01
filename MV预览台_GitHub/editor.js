@@ -1,0 +1,1224 @@
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const iframe = $("renderer");
+  const video = $("video");
+  const inspection = $("inspection");
+  const alternateAudio = new Audio();
+  const overlay = $("overlay");
+  const context = overlay.getContext("2d");
+  const surface = $("surface");
+  const pictures = new Map();
+  const pending = new Map();
+  const kindNames = {lyric: "歌词", text: "文字", image: "图片", video: "视频", "overlay-text": "字幕", "overlay-image": "图片"};
+  const model = {projects: [], project: null, library: null, view: null, scope: "timeline", edits: {},
+    selected: null, bridge: null, ready: false, generation: 0, fps: 60, count: 0, pts: null,
+    width: 1920, height: 1080, first: 0, end: 0, time: 0, frame: 0,
+    comparison: false, range: [null, null], seen: [], late: null, drag: null, audio: {mode: "auto", path: null}};
+  let layersTag = "";
+  let versionsTag = "";
+  let focusTimer;
+  let editTimer;
+  let edition = Promise.resolve();
+  let seekGeneration = null;
+  let targetFrame = null;
+  let heldFrame = null;
+  let feedbackUntil = 0;
+  let lastTick = 0;
+  let lastFocusKey = "";
+  let runtime;
+
+  const editMap = () => (model.edits[model.scope] ||= {});
+  const lower = (value, floor, ceiling) => Math.min(ceiling, Math.max(floor, value));
+  const round = (value, decimals = 3) => Number(value.toFixed(decimals));
+  const rest = (kind, id = model.project?.id) => "/api/" + id + "/" + kind;
+  const fileUrl = id => "/asset/" + model.project.id + "/" + id;
+  const isTimeline = () => model.view?.mode === "timeline";
+  const seeking = () => seekGeneration === model.generation;
+
+  function timecode(seconds) {
+    const prefix = seconds < -0.0005 ? "−" : "";
+    const ms = Math.round(Math.abs(seconds) * 1000);
+    return prefix + String(Math.floor(ms / 60000)).padStart(2, "0") + ":" +
+      String(Math.floor(ms / 1000) % 60).padStart(2, "0") + "." + String(ms % 1000).padStart(3, "0");
+  }
+
+  async function api(path, options) {
+    const response = await fetch(path, options);
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || "读取失败");
+    return body;
+  }
+
+  const post = (path, data, keepalive = false) => api(path, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data), keepalive,
+  });
+
+  function sync(text, state = "") {
+    $("sync").dataset.state = state;
+    $("sync-text").textContent = text;
+  }
+
+  function status(message, force = false) {
+    if (force) feedbackUntil = performance.now() + 5600;
+    if (force || performance.now() >= feedbackUntil) $("status").textContent = message;
+  }
+
+  function focus() {
+    const item = model.seen.find(layer => layer.key === model.selected);
+    return {mode: model.view.mode, sourceVersion: model.view.revision || null, nativeVersion: model.info?.version || null,
+      nativeEditRevision: model.info?.editRevision ?? null,
+      clip: model.view.clip ? {id: model.view.clip.id, name: model.view.clip.name, path: model.view.clip.path} : null,
+      frame: model.pts || isTimeline() ? model.frame : null, frameBase: 0, fps: model.fps || null,
+      variableFrameRate: model.variable || false,
+      time: round(model.time, 6), projectTime: isTimeline() ? round(model.time, 6) :
+        (model.view.clip.start == null ? null : round(model.view.clip.start + model.time, 6)),
+      shot: model.info?.shot || null, selected: item ? targetOf(item) : null, showingOriginal: model.comparison};
+  }
+
+  function targetOf(item) {
+    const {matrix, outsideDraw, ...target} = item;
+    return target;
+  }
+
+  function fileAction(task) {
+    return Promise.resolve().then(task).catch(error => status(error.message, true));
+  }
+
+  function rememberFocus() {
+    clearTimeout(focusTimer);
+    if (!model.ready || playing() || seeking() || model.drag) return;
+    const id = model.project.id;
+    const generation = model.generation;
+    const value = focus();
+    const stamp = id + JSON.stringify(value);
+    if (lastFocusKey === stamp) return;
+    focusTimer = setTimeout(() => {
+      if (model.generation !== generation) return;
+      lastFocusKey = stamp;
+      post(rest("focus", id), {focus: value}, true).catch(error => {
+        lastFocusKey = "";
+        sync("同步中断", "error");
+        status(error.message, true);
+      });
+    }, 230);
+  }
+
+  function stageHint(message) {
+    $("stage-hint").textContent = message || "";
+    $("stage-hint").hidden = !message;
+  }
+
+  function currentVersionText() {
+    if (!model.view) return "";
+    if (isTimeline()) return model.project.composition ? "素材时间线" : "原生渲染器";
+    return model.view.clip.name;
+  }
+
+  function projectTime() {
+    if (!model.ready) return null;
+    if (isTimeline()) return model.time;
+    return model.view.clip.start == null ? null : model.view.clip.start + model.time;
+  }
+
+  function dateOf(timestamp) {
+    return new Intl.DateTimeFormat("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"})
+      .format(new Date(timestamp * 1000));
+  }
+
+  function renderVersions() {
+    if (!model.library) return;
+    const tag = JSON.stringify([model.project.id, model.library, model.view?.mode, model.view?.clip?.id, model.late?.key]);
+    if (tag === versionsTag) return;
+    versionsTag = tag;
+    const list = $("version-list");
+    list.replaceChildren();
+    function add(name, meta, pressed, arrived, click) {
+      const button = document.createElement("button");
+      button.className = "version-choice";
+      button.classList.toggle("is-new", Boolean(arrived));
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(pressed));
+      const label = document.createElement("strong");
+      label.textContent = name;
+      const small = document.createElement("small");
+      small.textContent = meta;
+      button.title = name + "\n" + meta;
+      button.append(label, small);
+      button.addEventListener("click", () => fileAction(click));
+      list.append(button);
+    }
+    if (model.library.source) {
+      add(model.project.composition ? "素材时间线" : "原生渲染器",
+        (model.late?.key === "timeline" ? "有更新 · " : "可编辑 · ") + model.library.source.slice(0, 8),
+        isTimeline(), model.late?.key === "timeline", () =>
+          openView({mode: "timeline", revision: model.library.source}, {projectTime: projectTime()}));
+    }
+    for (const clip of model.library.clips) {
+      const chosen = model.view?.clip?.id === clip.id;
+      const arrived = model.late?.key === clip.id;
+      const meta = (arrived ? "新版本 · " : "") + dateOf(clip.modified) +
+        (clip.start == null ? "" : " · 从 " + timecode(clip.start));
+      add(clip.name, meta, chosen, arrived, () => {
+        if (!chosen) {
+          $("follow").checked = false;
+          localStorage.setItem("mvFollow", "false");
+        }
+        return openView({mode: "video", clip}, {projectTime: projectTime()});
+      });
+    }
+    const watchCount = model.library.watch.length;
+    $("folder-count").textContent = watchCount ? "监看 " + watchCount + " 个文件夹" : "";
+  }
+
+  async function readProjects(preferred) {
+    model.projects = await api("/api/projects");
+    $("project").replaceChildren(...model.projects.map(item => new Option(item.name, item.id)));
+    const saved = preferred || localStorage.getItem("mvProject") || "hydrogen";
+    const initial = model.projects.find(item => item.id === saved) || model.projects[0];
+    if (initial) await openProject(initial);
+    else {
+      stageHint("新建工程，选择素材文件夹开始预览。");
+      $("watch-folder").disabled = true;
+      sync("已连接");
+      status("等待新建工程");
+    }
+  }
+
+  async function openProject(project) {
+    if (!project) return;
+    await flushEdits();
+    clearTimeout(focusTimer);
+    const token = ++model.generation;
+    pause();
+    model.ready = false;
+    model.project = project;
+    model.library = null;
+    model.late = null;
+    $("project").value = project.id;
+    localStorage.setItem("mvProject", project.id);
+    stageHint("载入 " + project.name + "…");
+    const [library, state] = await Promise.all([api(rest("library")), api(rest("state"))]);
+    if (model.generation !== token) return;
+    model.library = library;
+    model.edits = state.edits;
+    model.audio = state.audio;
+    $("watch-folder").disabled = false;
+    $("sound-settings").disabled = false;
+    audioButton();
+    const last = state.focus;
+    const clip = library.clips.find(item => last?.clip?.id === item.id);
+    const initial = clip ? {mode: "video", clip} : library.source ?
+      {mode: "timeline", revision: library.source} : library.clips[0] ? {mode: "video", clip: library.clips[0]} : null;
+    if (initial) await openView(initial, {time: last?.mode === initial.mode ? last.time : undefined, selected: last?.selected?.key});
+    else {
+      model.view = null;
+      stopSurfaces();
+      stageHint("等待新的视频文件…");
+    }
+    renderVersions();
+  }
+
+  function waitFor(element, event, timeout, check = () => true) {
+    return new Promise((resolve, reject) => {
+      function clear() {
+        clearTimeout(timer);
+        element.removeEventListener(event, complete);
+        element.removeEventListener("error", fail);
+      }
+      function complete() {
+        if (!check()) return;
+        clear();
+        resolve();
+      }
+      function fail() {
+        clear();
+        reject(new Error("无法载入画面。请检查文件或浏览器支持的编码。"));
+      }
+      const timer = setTimeout(fail, timeout);
+      element.addEventListener(event, complete);
+      element.addEventListener("error", fail, {once: true});
+    });
+  }
+
+  function timeout(value, maximum) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("素材载入超时。可刷新版本后再试。")), maximum);
+      Promise.resolve(value).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+
+  function firstVideoTime() {
+    return new Promise(resolve => {
+      let callback;
+      let timer;
+      function finish(time) {
+        clearTimeout(timer);
+        if (callback != null) video.cancelVideoFrameCallback(callback);
+        resolve(Math.max(0, time));
+      }
+      timer = setTimeout(() => finish(video.readyState >= 2 ? video.currentTime : 0), 2200);
+      if (video.requestVideoFrameCallback) {
+        callback = video.requestVideoFrameCallback((_now, metadata) => finish(metadata.mediaTime));
+      } else {
+        video.addEventListener("loadeddata", () => finish(video.currentTime), {once: true});
+      }
+    });
+  }
+
+  function stopSurfaces() {
+    video.pause();
+    alternateAudio.pause();
+    if (alternateAudio.hasAttribute("src")) {
+      alternateAudio.removeAttribute("src");
+      alternateAudio.load();
+    }
+    video.hidden = true;
+    inspection.hidden = true;
+    if (video.hasAttribute("src")) {
+      video.removeAttribute("src");
+      video.load();
+    }
+    iframe.hidden = true;
+    iframe.removeAttribute("src");
+  }
+
+  async function openView(view, restore = {}) {
+    await flushEdits();
+    const token = ++model.generation;
+    const keep = () => model.generation === token;
+    clearTimeout(focusTimer);
+    pause();
+    stopSurfaces();
+    model.view = view;
+    model.scope = view.clip?.id || "timeline";
+    model.ready = false;
+    model.bridge = null;
+    model.info = null;
+    model.didIndex = false;
+    model.range = [null, null];
+    model.selected = restore.selected || null;
+    model.seen = [];
+    model.pts = null;
+    model.deferredIndex = null;
+    model.videoOrigin = 0;
+    model.videoDuration = 0;
+    model.variable = false;
+    model.count = 0;
+    model.time = 0;
+    model.frame = 0;
+    model.fps = null;
+    heldFrame = targetFrame = null;
+    model.late = model.late?.key === (view.clip?.id || "timeline") ? null : model.late;
+    renderVersions();
+    renderLayers(true);
+    updateControls();
+    stageHint("正在载入画面…");
+    $("view-name").textContent = currentVersionText();
+    $("view-meta").textContent = "";
+    try {
+      if (isTimeline()) {
+        const base = model.project.composition ? "/composition.html?project=" + model.project.id :
+          "/source/" + model.project.id + "/" + encodeURIComponent(model.project.renderer) + "/" + encodeURIComponent("MV渲染器.html") + "?review=1";
+        const url = base + "&rev=" + view.revision;
+        const loaded = waitFor(iframe, "load", 30000, () => {
+          const location = iframe.contentWindow?.location;
+          return location?.search.includes("rev=" + view.revision);
+        });
+        iframe.src = url;
+        iframe.hidden = false;
+        await loaded;
+        if (!keep()) return;
+        if (!iframe.contentWindow.MVready) throw new Error("此工程的渲染器入口加载失败。");
+        await timeout(iframe.contentWindow.MVready, 55000);
+        if (!keep()) return;
+        model.bridge = iframe.contentWindow.MVReview;
+        model.info = model.bridge.info();
+        model.startFps = model.info.fps || model.project.fps;
+        model.fps = model.startFps;
+        model.first = -model.info.pre;
+        model.end = model.info.end;
+        model.width = model.info.width;
+        model.height = model.info.height;
+        setTimeGrid();
+        await loadPictures(keep);
+        if (!keep()) return;
+        await model.bridge.setPatches(editMap(), !model.comparison, model.project.id, keep);
+        if (!keep()) return;
+      } else {
+        const loaded = waitFor(video, "loadedmetadata", 17000);
+        const origin = firstVideoTime();
+        video.src = "/media/" + model.project.id + "/" + view.clip.id;
+        video.muted = model.audio.mode !== "auto";
+        if (model.audio.mode === "file") {
+          alternateAudio.preload = "auto";
+          alternateAudio.src = "/sound/" + model.project.id;
+        }
+        video.hidden = false;
+        await loaded;
+        if (!keep()) return;
+        model.videoOrigin = await origin;
+        if (!keep()) return;
+        model.first = 0;
+        model.videoDuration = video.duration;
+        model.end = Math.max(0.001, model.videoDuration - model.videoOrigin);
+        model.width = video.videoWidth;
+        model.height = video.videoHeight;
+        setTimeGrid();
+        await loadPictures(keep);
+        if (!keep()) return;
+        api(rest("index/" + view.clip.id)).then(index => {
+          if (!keep()) return;
+          if (seeking()) {
+            model.deferredIndex = index;
+            return;
+          }
+          setIndex(index);
+          rememberFocus();
+        }).catch(error => {
+          if (!keep()) return;
+          model.didIndex = true;
+          status(error.message, true);
+          updateControls();
+        });
+      }
+      surface.style.setProperty("--aspect", model.width / model.height);
+      overlay.width = model.width;
+      overlay.height = model.height;
+      model.ready = true;
+      const absolute = restore.projectTime;
+      const relative = restore.time ?? (absolute == null ? model.first : isTimeline() ? absolute :
+        view.clip.start == null ? 0 : absolute - view.clip.start);
+      await seekTo(relative);
+      if (!keep()) return;
+      stageHint("");
+      updateControls();
+      renderLayers(true);
+      sync("改动自动同步");
+      rememberFocus();
+    } catch (error) {
+      if (!keep()) return;
+      stageHint(error.message);
+      updateControls();
+      status(error.message, true);
+    }
+  }
+
+  function setIndex(index) {
+    const base = index.pts[0];
+    const scale = index.timebase[0] / index.timebase[1];
+    model.pts = index.pts.map(value => (value - base) * scale);
+    model.fps = index.fps;
+    model.variable = index.variable;
+    model.indexEnd = index.end - base * scale;
+    model.end = Math.max(model.end, model.indexEnd);
+    model.didIndex = true;
+    if (!playing()) {
+      heldFrame = frameAt(model.time);
+      model.time = frameTime(heldFrame);
+    }
+    updateControls();
+  }
+
+  async function refreshLibrary(manual = false) {
+    const project = model.project;
+    if (!project || !model.library) return;
+    const next = await api(rest("library", project.id));
+    if (model.project !== project) return;
+    const before = model.library;
+    model.library = next;
+    const novel = next.clips.find(clip => !before.clips.some(previous => previous.id === clip.id));
+    if (novel) {
+      model.late = {key: novel.id, view: {mode: "video", clip: novel}};
+      status("新版本已到达 · " + novel.name, true);
+    } else if (before.source && next.source && before.source !== next.source) {
+      model.late = {key: "timeline", view: {mode: "timeline", revision: next.source}};
+      status("素材时间线已更新", true);
+    }
+    renderVersions();
+    const busy = model.drag || pending.size || seeking() || $("edit-panel").contains(document.activeElement) ||
+      document.querySelector("dialog[open]");
+    if (model.late && $("follow").checked && !busy && (model.ready || !model.view)) {
+      const view = model.late.view;
+      await openView(view, {projectTime: projectTime(), selected: model.selected});
+    } else if (manual && isTimeline() && !model.ready && next.source && !busy) {
+      await openView({mode: "timeline", revision: next.source});
+    }
+  }
+
+  function setTimeGrid() {
+    if (isTimeline()) model.count = Math.max(1, Math.ceil((model.end - model.first) * model.fps - 1e-7));
+    else model.count = Math.max(1, Math.ceil(model.end * 1000));
+  }
+
+  function frameAt(t) {
+    if (!model.pts) {
+      const offset = t - model.first;
+      return lower(Math.floor(offset * (model.fps || 1000) + 1e-6), 0, model.count - 1);
+    }
+    const pts = model.pts;
+    let low = 0, high = pts.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (pts[mid] <= t + 0.000015) low = mid + 1;
+      else high = mid;
+    }
+    return Math.max(0, low - 1);
+  }
+
+  function frameTime(frame) {
+    return model.pts ? model.pts[frame] : model.first + frame / (model.fps || 1000);
+  }
+
+  function playing() {
+    return isTimeline() ? Boolean(model.bridge?.playback().playing) : !video.paused && !video.ended;
+  }
+
+  function pause() {
+    if (model.bridge && isTimeline()) model.bridge.pause();
+    video.pause();
+    alternateAudio.pause();
+    if (model.ready) renderPlayback();
+  }
+
+  async function seekTo(time) {
+    if (!model.ready) return;
+    const frame = frameAt(lower(time, model.first, model.end));
+    await seekFrame(frame);
+  }
+
+  async function seekFrame(frame) {
+    if (!model.ready) return;
+    pause();
+    targetFrame = lower(frame, 0, (model.pts?.length || model.count) - 1);
+    const token = model.generation;
+    if (seeking()) return;
+    seekGeneration = token;
+    try {
+      while (targetFrame != null && token === model.generation) {
+        const requested = targetFrame;
+        targetFrame = null;
+        const time = frameTime(requested);
+        if (isTimeline()) {
+          await model.bridge.seek(time);
+        } else {
+          await seekVideo(time, requested, token);
+        }
+        if (token === model.generation) {
+          heldFrame = requested;
+          model.time = time;
+          renderPlayback();
+        }
+      }
+    } catch (error) {
+      if (token === model.generation) status(error.message, true);
+    } finally {
+      if (seekGeneration === token) seekGeneration = null;
+      if (token === model.generation) {
+        if (model.deferredIndex) {
+          const index = model.deferredIndex;
+          model.deferredIndex = null;
+          setIndex(index);
+        }
+        rememberFocus();
+      }
+    }
+  }
+
+  async function seekVideo(time, frame, token) {
+    // Seek inside the display interval. Some fragmented files have frames beyond the browser's advertised duration.
+    const start = model.videoOrigin + time;
+    const end = model.pts ? model.videoOrigin + (model.pts[frame + 1] ?? model.indexEnd) : start;
+    if (model.pts && model.videoDuration - start <= 0.0001) {
+      const image = await CanvasLayers.loadImage(rest("frame/" + model.view.clip.id + "/" + frame));
+      if (token !== model.generation) return;
+      inspection.width = model.width;
+      inspection.height = model.height;
+      inspection.getContext("2d").drawImage(image, 0, 0, model.width, model.height);
+      inspection.hidden = false;
+      return;
+    }
+    const sample = Math.min(model.videoDuration - 0.00001, (start + end) * 0.5);
+    if (Math.abs(video.currentTime - sample) > 0.00001 || video.seeking) {
+      const arrived = waitFor(video, "seeked", 8500);
+      video.currentTime = sample;
+      await arrived;
+    }
+    if (token === model.generation) inspection.hidden = true;
+  }
+
+  function step(by) {
+    if (!model.ready || (!isTimeline() && !model.pts)) return;
+    const location = playing() ? (isTimeline() ? model.bridge.playback().time : video.currentTime - model.videoOrigin) : model.time;
+    const value = targetFrame ?? heldFrame ?? frameAt(location);
+    return seekFrame(value + by);
+  }
+
+  async function togglePlay() {
+    if (!model.ready) return;
+    if (playing()) {
+      pause();
+      rememberFocus();
+      return;
+    }
+    if (seeking()) return;
+    const [begin, end] = model.range;
+    if ($("loop").checked && begin != null && end != null && (model.time < begin || model.time >= end)) await seekTo(begin);
+    if (isTimeline()) model.bridge.play();
+    else {
+      if (video.ended || !inspection.hidden) await seekFrame(0);
+      heldFrame = null;
+      await video.play();
+      alignAlternateAudio(true);
+    }
+    heldFrame = null;
+    renderPlayback();
+  }
+
+  function updateControls() {
+    const ready = model.ready;
+    const indexed = isTimeline() || Boolean(model.pts);
+    for (const id of ["play", "seek", "jump", "handoff", "in-point", "out-point", "add-text", "add-image", "compare"]) $(id).disabled = !ready;
+    $("previous").disabled = $("next").disabled = !ready || !indexed;
+    $("seek").max = Math.max(1, (model.pts?.length || model.count) - 1);
+    $("duration").textContent = timecode(model.end);
+    const fps = $("fps");
+    fps.querySelector("option[data-temporary]")?.remove();
+    const fixed = isTimeline() && model.project?.composition;
+    fps.disabled = !ready || !isTimeline() || fixed;
+    if (model.fps) {
+      if (model.variable || ![...fps.options].some(item => Number(item.value) === model.fps)) {
+        const option = new Option(model.variable ? "VFR" : String(model.fps), String(model.fps));
+        option.dataset.temporary = "1";
+        fps.add(option);
+      }
+      fps.value = String(model.fps);
+    } else {
+      const option = new Option("—", "");
+      option.dataset.temporary = "1";
+      fps.add(option);
+      fps.value = "";
+    }
+    if (ready) {
+      $("view-meta").textContent = isTimeline() ? (model.info.version || model.view.revision.slice(0, 8)) :
+        model.width + " × " + model.height + (model.pts ? (model.variable ? " · 可变帧率" : " · " + model.fps + " fps") : "");
+      renderPlayback();
+    }
+  }
+
+  function paintOverlays() {
+    context.clearRect(0, 0, overlay.width, overlay.height);
+    if (model.comparison) return;
+    for (const [key, patch] of Object.entries(editMap())) {
+      if (!key.startsWith("overlay:") || patch.hidden || model.time < patch.start || model.time >= patch.end) continue;
+      if (patch.target.kind === "overlay-text") {
+        CanvasLayers.text(context, patch.text || "", patch.x, patch.y, patch.size * (patch.scale ?? 1));
+      } else if (patch.replacement) {
+        CanvasLayers.image(context, pictures.get(patch.replacement.id), patch.x, patch.y,
+          patch.width * (patch.scale ?? 1), patch.height * (patch.scale ?? 1));
+      }
+    }
+  }
+
+  function renderPlayback() {
+    if (!model.ready) return;
+    const running = playing();
+    const indexed = Boolean(model.pts) || isTimeline();
+    model.frame = heldFrame ?? frameAt(model.time);
+    $("timecode").textContent = timecode(model.time);
+    $("framecode").textContent = indexed ? "F " + String(model.frame).padStart(6, "0") : model.didIndex ? "帧索引不可用" : "建立帧索引…";
+    $("seek").value = model.frame;
+    $("play").textContent = running ? "❚❚" : "▶";
+    $("play").setAttribute("aria-label", running ? "暂停" : "播放");
+    const aligned = projectTime();
+    const description = isTimeline() ? model.info?.shot || "" :
+      aligned == null ? model.view.clip.note || "视频片段" : "项目时间 " + timecode(aligned);
+    $("shot").textContent = description;
+    $("shot").title = description;
+    const [begin, end] = model.range;
+    $("range").textContent = begin != null || end != null ? (begin == null ? "—" : timecode(begin)) +
+      " → " + (end == null ? "—" : timecode(end)) : "";
+    paintOverlays();
+    renderLayers();
+    if (isTimeline()) status(model.info?.status || "时间线已就绪");
+    else status("视频片段 · 编辑为预览叠加层");
+  }
+
+  function tick(now) {
+    requestAnimationFrame(tick);
+    if (!model.ready || seeking() || now - lastTick < 65) return;
+    lastTick = now;
+    if (isTimeline()) {
+      model.info = model.bridge.info();
+      if (heldFrame == null) model.time = model.info.time;
+    } else if (heldFrame == null) {
+      model.time = Math.max(0, video.currentTime - model.videoOrigin);
+      if (playing()) alignAlternateAudio(false);
+    }
+    const [begin, end] = model.range;
+    if (playing() && $("loop").checked && begin != null && end != null && model.time >= end) {
+      seekTo(begin).then(togglePlay);
+      return;
+    }
+    renderPlayback();
+  }
+
+  function audioButton() {
+    $("sound-settings").textContent = model.audio.mode === "mute" ? "音频 · 静音" :
+      model.audio.mode === "file" ? "音频 · 本地" : "音频 · 自动";
+    $("sound-settings").title = model.audio.path || "选择预览音轨";
+  }
+
+  function alignAlternateAudio(start) {
+    if (model.audio.mode !== "file" || !alternateAudio.hasAttribute("src") || !Number.isFinite(alternateAudio.duration)) return;
+    const time = video.currentTime - model.videoOrigin + (model.view?.clip?.start ?? 0);
+    if (time < 0 || time >= alternateAudio.duration) {
+      alternateAudio.pause();
+      return;
+    }
+    if (start || Math.abs(alternateAudio.currentTime - time) > 0.23) alternateAudio.currentTime = time;
+    if (alternateAudio.paused && !model.audioStarting) {
+      model.audioStarting = true;
+      alternateAudio.play().catch(error => status("本地音频播放失败：" + error.message, true))
+        .finally(() => { model.audioStarting = false; });
+    }
+  }
+
+  function overlayLayers() {
+    const layers = [];
+    for (const [key, patch] of Object.entries(editMap())) {
+      if (!key.startsWith("overlay:")) continue;
+      if (key !== model.selected && (model.time < patch.start || model.time >= patch.end)) continue;
+      layers.push({...patch.target, key, start: patch.start, end: patch.end,
+        x: patch.x, y: patch.y, matrix: {a: 1, b: 0, c: 0, d: 1}});
+    }
+    return layers;
+  }
+
+  function itemName(item) {
+    const patch = editMap()[item.key];
+    if (item.kind === "image" || item.kind === "overlay-image" || item.kind === "video") {
+      return patch?.replacement?.name || item.name || item.original || "图片";
+    }
+    return patch?.text ?? (item.name || item.original) ?? "字幕";
+  }
+
+  function renderLayers(force = false) {
+    const layers = model.ready ? [...overlayLayers(), ...(model.info?.layers || [])] : [];
+    model.seen = layers;
+    const key = model.selected;
+    const chosen = layers.find(item => item.key === key);
+    const map = editMap();
+    const tag = JSON.stringify([model.scope, key,
+      layers.map(layer => [layer.key, itemName(layer), Boolean(map[layer.key]), !!layer.outsideDraw, !!map[layer.key]?.hidden]),
+      model.info?.unmapped, model.comparison]);
+    if (tag === layersTag && !force) return;
+    layersTag = tag;
+    $("layer-count").textContent = layers.length;
+    $("layer-empty").hidden = layers.length > 0;
+    const list = $("layer-list");
+    list.replaceChildren();
+    for (const item of layers) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "layer-choice";
+      button.setAttribute("aria-pressed", String(item.key === key));
+      const kind = document.createElement("span");
+      kind.className = "layer-kind";
+      kind.textContent = kindNames[item.kind];
+      const label = document.createElement("span");
+      label.className = "layer-label";
+      label.textContent = itemName(item).replaceAll("\n", " ");
+      button.title = label.textContent + (item.outsideDraw ? " · 本帧未绘制" : "");
+      button.append(kind, label);
+      if (map[item.key] || item.outsideDraw) {
+        const marked = document.createElement("span");
+        marked.className = "layer-change";
+        marked.textContent = map[item.key]?.hidden ? "隐藏" : item.outsideDraw ? "未绘制" : "已改";
+        button.append(marked);
+      }
+      button.addEventListener("click", () => {
+        pause();
+        model.selected = item.key;
+        renderLayers(true);
+        rememberFocus();
+      });
+      list.append(button);
+    }
+    $("edit-panel").hidden = !chosen;
+    $("unmapped").hidden = !model.info?.unmapped;
+    if (model.info?.unmapped) $("unmapped").textContent = model.info.unmapped + " 项改动等待匹配新版图层";
+    const movable = Boolean(chosen?.matrix && !model.comparison);
+    surface.classList.toggle("drag-enabled", movable);
+    $("drag-hint").hidden = !movable;
+    if (!chosen) return;
+    const patch = map[key] || {};
+    const picture = chosen.kind === "image" || chosen.kind === "overlay-image";
+    const text = chosen.kind === "text" || chosen.kind === "lyric" || chosen.kind === "overlay-text";
+    const absolute = key.startsWith("overlay:");
+    $("target-title").textContent = itemName(chosen);
+    $("reset").textContent = absolute ? "移除" : "还原";
+    $("reset").disabled = !map[key];
+    $("text-row").hidden = !text;
+    $("image-row").hidden = !picture;
+    $("scale-row").hidden = chosen.kind === "lyric";
+    $("trim-row").hidden = !absolute;
+    $("x-label").textContent = $("y-label").textContent = absolute ? "坐标 px" : "位移 px";
+    $("replacement-name").textContent = patch.replacement?.name || chosen.sourceAsset || "";
+    fill("text-value", patch.text ?? chosen.original ?? "");
+    fill("position-x", absolute ? patch.x : patch.dx ?? 0);
+    fill("position-y", absolute ? patch.y : patch.dy ?? 0);
+    fill("scale", patch.scale ?? 1);
+    fill("start", patch.start);
+    fill("end", patch.end);
+    $("layer-hidden").checked = patch.hidden || false;
+  }
+
+  function fill(id, value) {
+    if (document.activeElement !== $(id)) $(id).value = value ?? "";
+  }
+
+  function selected() {
+    return model.seen.find(layer => layer.key === model.selected);
+  }
+
+  async function loadPictures(keep = () => true) {
+    const ids = new Set(Object.values(editMap()).map(item => item.replacement?.id).filter(Boolean));
+    await Promise.all([...ids].map(async id => {
+      if (pictures.has(id)) return;
+      try {
+        const asset = await CanvasLayers.loadImage(fileUrl(id));
+        if (keep()) pictures.set(id, asset);
+      } catch (error) {
+        if (keep()) status("部分替换图片无法载入。", true);
+      }
+    }));
+  }
+
+  function refreshPatches() {
+    model.bridge?.updatePatches(editMap(), !model.comparison);
+    if (model.bridge) model.info = model.bridge.info();
+    paintOverlays();
+    renderLayers(true);
+  }
+
+  function queueEdit(item, fields, save = true) {
+    const map = editMap();
+    const previous = map[item.key];
+    const target = previous?.target || targetOf(item);
+    if (fields === null) delete map[item.key];
+    else map[item.key] = {...previous, ...fields, target};
+    refreshPatches();
+    if (!save) return;
+    clearTimeout(focusTimer);
+    const id = model.project.id;
+    const key = JSON.stringify([id, model.scope, item.key]);
+    const before = pending.get(key);
+    pending.set(key, {id, body: {scope: model.scope, key: item.key, target, focus: focus(),
+      fields: fields === null ? null : {...before?.body.fields, ...fields}}});
+    sync("保存改动中", "busy");
+    clearTimeout(editTimer);
+    editTimer = setTimeout(() => flushEdits().catch(error => status(error.message, true)), 250);
+  }
+
+  async function flushEdits() {
+    clearTimeout(editTimer);
+    if (pending.size) {
+      const batch = [...pending.entries()];
+      pending.clear();
+      edition = edition.catch(() => {}).then(async () => {
+        const failed = [];
+        for (const [key, action] of batch) {
+          try {
+            await post(rest("edit", action.id), action.body, true);
+          } catch (error) {
+            failed.push(error);
+            if (!pending.has(key)) pending.set(key, action);
+          }
+        }
+        if (failed.length) {
+          sync("改动待重试", "error");
+          throw failed[0];
+        }
+        if (!pending.size) sync("改动已同步");
+      });
+    }
+    return edition;
+  }
+
+  function numericEdit(input, attribute) {
+    const item = selected();
+    const value = $(input).valueAsNumber;
+    if (!item || !Number.isFinite(value)) return;
+    const isOverlay = item.key.startsWith("overlay:");
+    if (attribute === "x" || attribute === "y") {
+      queueEdit(item, {[isOverlay ? attribute : "d" + attribute]: lower(value, -32768, 32768)});
+      return;
+    }
+    if (attribute === "scale") queueEdit(item, {scale: lower(value, 0.05, 12)});
+    if (attribute === "start" || attribute === "end") {
+      const patch = editMap()[item.key];
+      const mark = lower(value, model.first, model.end);
+      if ((attribute === "start" && mark >= patch.end) || (attribute === "end" && mark <= patch.start)) {
+        $(input).value = patch[attribute];
+        status("结束时间应晚于开始时间。", true);
+        return;
+      }
+      queueEdit(item, {[attribute]: mark});
+    }
+  }
+
+  async function upload(file) {
+    if (file.size > 32 * 1024 * 1024) throw new Error("替换图片最多 32 MB。");
+    const generation = model.generation;
+    const result = await api(rest("upload") + "?name=" + encodeURIComponent(file.name), {method: "POST", body: file});
+    const asset = await CanvasLayers.loadImage(fileUrl(result.id));
+    if (generation !== model.generation) throw new Error("工程已切换，请重新选择图片。");
+    pictures.set(result.id, asset);
+    return result;
+  }
+
+  async function replaceImage(file) {
+    if (!file) return;
+    const item = selected();
+    if (!item) return;
+    const picture = await upload(file);
+    if (model.bridge) {
+      const next = {...editMap(), [item.key]: {...editMap()[item.key], replacement: picture}};
+      await model.bridge.setPatches(next, !model.comparison, model.project.id);
+    }
+    queueEdit(item, {replacement: picture});
+  }
+
+  function addOverlay(picture = null) {
+    if (!model.ready) return;
+    pause();
+    if (model.comparison) {
+      $("compare").checked = false;
+      model.comparison = false;
+    }
+    const key = "overlay:" + crypto.randomUUID();
+    const item = {key, kind: picture ? "overlay-image" : "overlay-text",
+      original: picture ? picture.name : "新字幕"};
+    const start = round(model.time);
+    const end = Math.min(model.end, start + 3);
+    const patch = {start, end, x: Math.round(model.width / 2), scale: 1};
+    if (picture) {
+      const asset = pictures.get(picture.id);
+      const height = Math.min(model.height * .42, model.width * .55 * asset.naturalHeight / asset.naturalWidth);
+      Object.assign(patch, {y: Math.round(model.height / 2), height: Math.round(height),
+        width: Math.max(1, Math.round(height * asset.naturalWidth / asset.naturalHeight)), replacement: picture});
+    } else {
+      Object.assign(patch, {y: Math.round(model.height * .85), size: Math.round(Math.min(model.width, model.height) * .052), text: "新字幕"});
+    }
+    model.selected = key;
+    queueEdit(item, patch);
+    if (!picture) {
+      $("text-value").focus();
+      $("text-value").select();
+    }
+  }
+
+  function dragStart(event) {
+    const item = selected();
+    if (!model.ready || !item?.matrix || model.comparison || event.button !== 0) return;
+    pause();
+    const patch = editMap()[item.key];
+    const absolute = item.key.startsWith("overlay:");
+    const x = absolute ? "x" : "dx", y = absolute ? "y" : "dy";
+    const rect = overlay.getBoundingClientRect();
+    model.drag = {item, id: event.pointerId, mx: event.clientX, my: event.clientY, x, y,
+      startX: patch?.[x] ?? 0, startY: patch?.[y] ?? 0, scaleX: overlay.width / rect.width,
+      scaleY: overlay.height / rect.height, original: patch, changed: null};
+    overlay.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+
+  function dragMove(event) {
+    const drag = model.drag;
+    if (!drag || drag.id !== event.pointerId) return;
+    const {a, b, c, d} = drag.item.matrix;
+    const determinant = a * d - b * c;
+    if (Math.abs(determinant) < 0.000001) return;
+    const dx = (event.clientX - drag.mx) * drag.scaleX;
+    const dy = (event.clientY - drag.my) * drag.scaleY;
+    drag.changed = {[drag.x]: lower(Math.round(drag.startX + (d * dx - c * dy) / determinant), -32768, 32768),
+      [drag.y]: lower(Math.round(drag.startY + (a * dy - b * dx) / determinant), -32768, 32768)};
+    if (drag.changed[drag.x] !== drag.startX || drag.changed[drag.y] !== drag.startY || editMap()[drag.item.key]) {
+      queueEdit(drag.item, drag.changed, false);
+    }
+  }
+
+  function dragEnd(event, cancelled = false) {
+    const drag = model.drag;
+    if (!drag || drag.id !== event.pointerId) return;
+    model.drag = null;
+    if (!cancelled && drag.changed && (drag.changed[drag.x] !== drag.startX || drag.changed[drag.y] !== drag.startY)) {
+      queueEdit(drag.item, drag.changed);
+    } else {
+      if (drag.original) editMap()[drag.item.key] = drag.original;
+      else delete editMap()[drag.item.key];
+      refreshPatches();
+    }
+  }
+
+  function frameImage() {
+    const output = document.createElement("canvas");
+    const ratio = Math.min(1, 1400 / Math.max(model.width, model.height));
+    output.width = Math.round(model.width * ratio);
+    output.height = Math.round(model.height * ratio);
+    const image = output.getContext("2d");
+    const original = isTimeline() ? iframe.contentDocument.querySelector("#out") : inspection.hidden ? video : inspection;
+    image.drawImage(original, 0, 0, output.width, output.height);
+    image.drawImage(overlay, 0, 0, output.width, output.height);
+    return output.toDataURL("image/jpeg", 0.84).split(",", 2)[1];
+  }
+
+  function bindForm(id, onSubmit) {
+    const form = $(id + "-form");
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const errorBox = $(id + "-error");
+      errorBox.textContent = "";
+      const button = form.querySelector('button[type="submit"]');
+      button.disabled = true;
+      try {
+        await onSubmit();
+      } catch (error) {
+        errorBox.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
+  function handoffPrompt(project, revision, note) {
+    const command = ["-B", runtime.entry];
+    if (runtime.dataDirectory) command.push("--data", runtime.dataDirectory);
+    command.push("status", "--project", project);
+    const lines = [
+      "请用 mv-preview-review skill 读取工程 " + project + " 的交接（修订 " + revision + "），根据当前帧和已保存的改动继续。",
+      "可直接读取这个 skill 文件。",
+      runtime.skill,
+      "请用本机 Python 执行以下参数（JSON 数组）读取当前状态。",
+      JSON.stringify(command),
+    ];
+    if (note) lines.push("本轮关注 " + note);
+    return lines.join("\n");
+  }
+
+  function bindButtons() {
+    $("project").addEventListener("change", () => fileAction(() =>
+      openProject(model.projects.find(item => item.id === $("project").value))));
+    $("rescan").addEventListener("click", () => fileAction(() => refreshLibrary(true)));
+    $("new-project").onclick = () => $("create-dialog").showModal();
+    $("watch-folder").onclick = () => {
+      $("watched-paths").textContent = (model.library?.watch || []).join("\n");
+      $("watch-dialog").showModal();
+    };
+    function toggleAudioForm() {
+      const mode = $("audio-mode").value;
+      $("audio-file-row").hidden = mode !== "file";
+      $("audio-path").required = mode === "file";
+      $("audio-tip").textContent = mode === "file" ? "选择本机文件做预览音轨。" :
+        mode === "mute" ? "静音预览保留播放和逐帧检查。" : "优先使用时间线指定的音轨或视频内嵌音轨。";
+    }
+    $("sound-settings").onclick = () => fileAction(async () => {
+      pause();
+      const settings = await api(rest("audio"));
+      $("audio-options").replaceChildren(...settings.paths.map(path => new Option(path)));
+      $("audio-mode").value = settings.choice.mode;
+      $("audio-path").value = settings.choice.path || "";
+      $("audio-error").textContent = "";
+      toggleAudioForm();
+      $("audio-dialog").showModal();
+    });
+    $("audio-mode").onchange = toggleAudioForm;
+    $("browse-audio").onclick = () => fileAction(async () => {
+      $("browse-audio").disabled = true;
+      try {
+        const result = await post("/api/pick-audio", {});
+        if (result.path) $("audio-path").value = result.path;
+      } finally {
+        $("browse-audio").disabled = false;
+      }
+    });
+    bindForm("audio", async () => {
+      const old = model.audio;
+      model.audio = await post(rest("audio"), {mode: $("audio-mode").value, path: $("audio-path").value.trim()});
+      audioButton();
+      $("audio-dialog").close();
+      if (model.view && (old.mode !== model.audio.mode || old.path !== model.audio.path)) {
+        await openView(model.view, {time: model.time, selected: model.selected});
+      }
+      status("已应用预览音频设置", true);
+    });
+    for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => $(button.dataset.close).close();
+    for (const [button, field] of [["browse-assets", "asset-folder"], ["browse-watch", "watch-path"]]) {
+      $(button).onclick = () => fileAction(async () => {
+        $(button).disabled = true;
+        try {
+          const result = await post("/api/pick-directory", {});
+          if (result.path) $(field).value = result.path;
+        } finally {
+          $(button).disabled = false;
+        }
+      });
+    }
+    bindForm("create", async () => {
+      const [width, height] = $("aspect-select").value.split(",").map(Number);
+      const result = await post("/api/create", {name: $("create-name").value.trim(), folder: $("asset-folder").value.trim(),
+        fps: Number($("create-fps").value), width, height,
+        files: $("asset-files").value.split("\n").map(file => file.trim()).filter(Boolean)});
+      $("create-dialog").close();
+      $("create-form").reset();
+      await readProjects(result.id);
+    });
+    bindForm("watch", async () => {
+      await post(rest("watch"), {folder: $("watch-path").value.trim()});
+      $("watch-dialog").close();
+      $("watch-path").value = "";
+      await refreshLibrary();
+    });
+    $("jump").onclick = () => {
+      $("jump-value").value = timecode(model.time).replace("−", "-");
+      $("jump-dialog").showModal();
+      $("jump-value").select();
+    };
+    bindForm("jump", async () => {
+      const raw = $("jump-value").value.trim();
+      const frame = /^f\s*(\d+)$/i.exec(raw);
+      if (frame) {
+        if (!model.pts && !isTimeline()) throw new Error("请等待帧索引就绪。");
+        await seekFrame(Number(frame[1]));
+      } else {
+        const time = /^(-)?(?:(\d+):)?(\d+(?:\.\d+)?)$/.exec(raw);
+        if (!time) throw new Error("请输入秒数、分:秒，或 F 加帧号。");
+        const seconds = ((Number(time[2]) || 0) * 60 + Number(time[3])) * (time[1] ? -1 : 1);
+        await seekTo(seconds);
+      }
+      $("jump-dialog").close();
+    });
+    $("handoff").onclick = () => {
+      pause();
+      $("handoff-at").textContent = model.project.name + " · " + currentVersionText() + " · " + timecode(model.time);
+      $("copy-wrap").hidden = true;
+      $("handoff-note").value = "";
+      $("handoff-dialog").showModal();
+    };
+    bindForm("handoff", async () => {
+      clearTimeout(focusTimer);
+      await flushEdits();
+      const value = {...focus(), note: $("handoff-note").value.trim()};
+      const result = await post(rest("handoff"), {focus: value, image: $("handoff-image").checked ? frameImage() : null});
+      lastFocusKey = model.project.id + JSON.stringify(focus());
+      const prompt = handoffPrompt(model.project.id, result.revision, value.note);
+      $("copy-wrap").hidden = false;
+      $("copy-text").value = prompt;
+      $("copy-text").select();
+      try {
+        await navigator.clipboard.writeText(prompt);
+        status("交接已保存，提示已复制。", true);
+      } catch (error) {
+        status("交接已保存，可复制上面的提示。", true);
+      }
+      sync("交接已保存");
+    });
+    $("follow").checked = localStorage.getItem("mvFollow") !== "false";
+    $("follow").onchange = () => {
+      localStorage.setItem("mvFollow", String($("follow").checked));
+      if ($("follow").checked) fileAction(() => refreshLibrary());
+    };
+    $("compare").onchange = () => {
+      model.comparison = $("compare").checked;
+      refreshPatches();
+      rememberFocus();
+    };
+    $("play").onclick = () => fileAction(togglePlay);
+    $("previous").onclick = () => fileAction(() => step(-1));
+    $("next").onclick = () => fileAction(() => step(1));
+    $("seek").oninput = () => fileAction(() => seekFrame(Number($("seek").value)));
+    $("fps").onchange = () => {
+      const t = model.time;
+      model.fps = Number($("fps").value);
+      setTimeGrid();
+      updateControls();
+      fileAction(() => seekTo(t));
+    };
+    for (const [button, index] of [["in-point", 0], ["out-point", 1]]) {
+      $(button).onclick = () => {
+        model.range[index] = model.time;
+        if (model.range[0] != null && model.range[1] != null && model.range[0] >= model.range[1]) model.range[1 - index] = null;
+        renderPlayback();
+      };
+    }
+    $("add-text").onclick = () => addOverlay();
+    $("add-image").onclick = () => $("overlay-image-input").click();
+    $("overlay-image-input").onchange = event => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (file) fileAction(async () => addOverlay(await upload(file)));
+    };
+    $("replace-image").onclick = () => $("image-input").click();
+    $("image-input").onchange = event => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (file) fileAction(() => replaceImage(file));
+    };
+    $("reset").onclick = () => {
+      const item = selected();
+      if (!item) return;
+      if (item.key.startsWith("overlay:")) model.selected = null;
+      queueEdit(item, null);
+    };
+    $("layer-hidden").onchange = () => {
+      const item = selected();
+      if (item) queueEdit(item, {hidden: $("layer-hidden").checked});
+    };
+    $("text-value").addEventListener("input", () => {
+      const item = selected();
+      if (item) queueEdit(item, {text: $("text-value").value});
+    });
+    for (const [id, key] of [["position-x", "x"], ["position-y", "y"], ["scale", "scale"], ["start", "start"], ["end", "end"]]) {
+      $(id).addEventListener("change", () => numericEdit(id, key));
+    }
+    overlay.addEventListener("pointerdown", dragStart);
+    overlay.addEventListener("pointermove", dragMove);
+    overlay.addEventListener("pointerup", dragEnd);
+    overlay.addEventListener("pointercancel", event => dragEnd(event, true));
+    video.addEventListener("ended", () => { alternateAudio.pause(); renderPlayback(); rememberFocus(); });
+    document.addEventListener("keydown", event => {
+      if (document.querySelector("dialog[open]") || event.target.matches("input:not([type=range]),textarea,select,[contenteditable]") ||
+        event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.code === "Space") {
+        if (event.target.matches("button")) return;
+        event.preventDefault();
+        fileAction(togglePlay);
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        fileAction(() => step((event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 10 : 1)));
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushEdits().catch(() => {});
+    });
+  }
+
+  async function start() {
+    bindButtons();
+    const info = await api("/health");
+    runtime = {
+      entry: info.entry || info.location + "/mv_review.py",
+      skill: info.skill || info.location + "/mv-preview-review/SKILL.md",
+      dataDirectory: info.dataDirectory,
+    };
+    setInterval(() => fileAction(refreshLibrary), 2400);
+    requestAnimationFrame(tick);
+    await readProjects();
+  }
+
+  start().catch(error => {
+    stageHint(error.message);
+    sync("连接失败", "error");
+  });
+})();

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MV 预览台</title>
+  <link rel="stylesheet" href="/editor.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">▸</span><h1>MV 预览台</h1></div>
+    <div class="project-switch">
+      <label for="project" class="sr-only">当前工程</label>
+      <select id="project"></select>
+      <button id="new-project" type="button">＋ 新建工程</button>
+    </div>
+    <div class="top-actions">
+      <span class="sync" id="sync"><span class="sync-dot"></span><span id="sync-text">正在连接</span></span>
+      <button id="handoff" type="button" class="primary" disabled>交接给 Agent</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="panel versions">
+      <div class="panel-header">
+        <h2>版本</h2>
+        <button id="rescan" class="icon-button" type="button" title="刷新版本" aria-label="刷新版本">↻</button>
+      </div>
+      <label class="follow"><input id="follow" type="checkbox" checked> 跟随新版本</label>
+      <div id="version-list" class="version-list" aria-label="可预览版本"></div>
+      <div class="watch-block">
+        <button id="watch-folder" type="button">＋ 监看文件夹</button>
+        <span id="folder-count" class="secondary"></span>
+      </div>
+    </aside>
+
+    <section class="monitor" aria-label="预览与走带">
+      <div class="monitor-top">
+        <div class="view-title">
+          <strong id="view-name">选择一个工程</strong>
+          <span id="view-meta" class="secondary"></span>
+        </div>
+        <div class="monitor-actions">
+          <button id="sound-settings" type="button" class="subtle" disabled>音频</button>
+          <label class="compare"><input id="compare" type="checkbox"> 预览原始画面</label>
+        </div>
+      </div>
+      <div class="stage">
+        <div class="surface" id="surface">
+          <iframe id="renderer" title="时间线预览" hidden></iframe>
+          <video id="video" preload="auto" playsinline hidden></video>
+          <canvas id="inspection" aria-label="解码的停帧" hidden></canvas>
+          <canvas id="overlay" aria-label="预览叠加图层"></canvas>
+          <div id="stage-hint" role="status">正在加载工程…</div>
+          <div id="drag-hint" hidden>拖动画面移动选中图层</div>
+        </div>
+      </div>
+      <div class="transport">
+        <div class="position">
+          <div><output id="timecode">00:00.000</output><span id="framecode" class="mono secondary">F 000000</span></div>
+          <button id="jump" type="button" class="subtle" title="输入时间或帧号">跳转</button>
+        </div>
+        <div class="slider-line">
+          <input type="range" id="seek" min="0" max="1000" value="0" aria-label="播放位置" disabled>
+          <span id="duration" class="mono secondary">00:00.000</span>
+        </div>
+        <div class="transport-bottom">
+          <div class="transport-buttons">
+            <button id="previous" class="step" type="button" title="← 上一帧" disabled>−1 帧</button>
+            <button id="play" class="play" type="button" aria-label="播放" title="空格 播放或暂停" disabled>▶</button>
+            <button id="next" class="step" type="button" title="→ 下一帧" disabled>＋1 帧</button>
+            <label class="fps-select" for="fps">帧率 <select id="fps"><option>24</option><option>25</option><option>30</option><option>50</option><option>60</option></select></label>
+          </div>
+          <div class="loop-buttons">
+            <button id="in-point" type="button" title="用当前帧设置循环起点">设入点</button>
+            <button id="out-point" type="button" title="用当前帧设置循环终点">设出点</button>
+            <label class="toggle-loop"><input id="loop" type="checkbox"> 循环</label>
+          </div>
+        </div>
+        <div class="transport-footer">
+          <span id="shot" title=""></span>
+          <span id="range" class="secondary"></span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel inspector">
+      <div class="panel-header">
+        <h2>当前帧图层</h2>
+        <span id="layer-count" class="mono secondary">0</span>
+      </div>
+      <div class="layer-actions">
+        <button id="add-text" type="button" disabled>＋ 字幕</button>
+        <button id="add-image" type="button" disabled>＋ 图片</button>
+      </div>
+      <div id="layer-list" class="layer-list" aria-label="该时刻可编辑图层"></div>
+      <p id="layer-empty" class="secondary">这里显示当前帧可编辑的字幕、图片和文字。</p>
+      <div id="edit-panel" class="edit-panel" hidden>
+        <div class="edit-title">
+          <strong id="target-title"></strong>
+          <button id="reset" type="button" class="subtle">还原</button>
+        </div>
+        <label class="field" id="text-row">文字<textarea id="text-value" rows="3" maxlength="4000"></textarea></label>
+        <div class="image-row" id="image-row" hidden>
+          <button id="replace-image" type="button">选择替换图片</button>
+          <span id="replacement-name" class="secondary"></span>
+        </div>
+        <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" hidden>
+        <div class="field-grid">
+          <label class="field">水平 <span id="x-label">位移 px</span><input id="position-x" type="number" step="1"></label>
+          <label class="field">垂直 <span id="y-label">位移 px</span><input id="position-y" type="number" step="1"></label>
+        </div>
+        <label class="field" id="scale-row">缩放<input id="scale" type="number" step="0.05" min="0.05" max="12"></label>
+        <div class="field-grid" id="trim-row" hidden>
+          <label class="field">起点 秒<input id="start" type="number" step="0.001"></label>
+          <label class="field">终点 秒<input id="end" type="number" step="0.001"></label>
+        </div>
+        <label class="visibility"><input id="layer-hidden" type="checkbox"> 隐藏此层</label>
+      </div>
+      <div id="unmapped" class="unmapped" hidden></div>
+    </aside>
+  </main>
+
+  <footer class="bottom-status">
+    <span id="status" role="status">加载中</span>
+    <span class="shortcuts">空格 播放 / 暂停 <span>← → 逐帧</span> Shift + ← → 十帧</span>
+  </footer>
+  <input type="file" id="overlay-image-input" accept="image/png,image/jpeg,image/webp" hidden>
+
+  <dialog id="create-dialog">
+    <form id="create-form">
+      <div class="dialog-title"><h2>新建预览工程</h2><button type="button" data-close="create-dialog" aria-label="关闭">×</button></div>
+      <label class="field">工程名称<input id="create-name" required maxlength="100" placeholder="例如 新片预览"></label>
+      <div class="field folder-field">
+        <label for="asset-folder">素材文件夹</label>
+        <div><input id="asset-folder" required placeholder="粘贴完整路径"><button id="browse-assets" type="button">浏览</button></div>
+      </div>
+      <label class="field">素材顺序 <span class="secondary">选填，每行一个路径</span><textarea id="asset-files" rows="3" placeholder="片段01.mp4&#10;海报.png&#10;配乐.wav"></textarea></label>
+      <p class="dialog-hint">留空时按文件名顺序使用文件夹里的图片和视频。图片默认显示 3 秒。</p>
+      <div class="field-grid">
+        <label class="field">画幅<select id="aspect-select"><option value="1920,1080">横版 16:9</option><option value="1080,1920">竖版 9:16</option><option value="1080,1080">方形 1:1</option></select></label>
+        <label class="field">帧率<select id="create-fps"><option>24</option><option>25</option><option selected>30</option><option>50</option><option>60</option></select></label>
+      </div>
+      <div class="dialog-error" id="create-error" role="alert"></div>
+      <div class="dialog-actions"><button type="button" data-close="create-dialog">取消</button><button type="submit" class="primary">创建并预览</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="watch-dialog">
+    <form id="watch-form">
+      <div class="dialog-title"><h2>监看版本文件夹</h2><button type="button" data-close="watch-dialog" aria-label="关闭">×</button></div>
+      <div class="field folder-field">
+        <label for="watch-path">新片段的输出目录</label>
+        <div><input id="watch-path" required placeholder="粘贴完整路径"><button id="browse-watch" type="button">浏览</button></div>
+      </div>
+      <p id="watched-paths" class="dialog-hint"></p>
+      <div class="dialog-error" id="watch-error" role="alert"></div>
+      <div class="dialog-actions"><button type="button" data-close="watch-dialog">取消</button><button type="submit" class="primary">开始监看</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="jump-dialog">
+    <form id="jump-form">
+      <div class="dialog-title"><h2>跳转</h2><button type="button" data-close="jump-dialog" aria-label="关闭">×</button></div>
+      <label class="field">时间或帧号<input id="jump-value" placeholder="00:12.500 或 F360" required></label>
+      <div class="dialog-error" id="jump-error" role="alert"></div>
+      <div class="dialog-actions"><button type="button" data-close="jump-dialog">取消</button><button type="submit" class="primary">跳转</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="audio-dialog">
+    <form id="audio-form">
+      <div class="dialog-title"><h2>预览音频</h2><button type="button" data-close="audio-dialog" aria-label="关闭">×</button></div>
+      <label class="field">音频来源<select id="audio-mode">
+        <option value="auto">自动使用工程音轨</option><option value="file">选择本地音频文件</option><option value="mute">静音</option>
+      </select></label>
+      <div class="field folder-field" id="audio-file-row" hidden>
+        <label for="audio-path">音频文件</label>
+        <div><input id="audio-path" list="audio-options" placeholder="选择文件或粘贴完整路径"><button id="browse-audio" type="button">浏览</button></div>
+        <datalist id="audio-options"></datalist>
+      </div>
+      <p id="audio-tip" class="dialog-hint">优先使用时间线指定的音轨或视频内嵌音轨。</p>
+      <div class="dialog-error" id="audio-error" role="alert"></div>
+      <div class="dialog-actions"><button type="button" data-close="audio-dialog">取消</button><button type="submit" class="primary">应用</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="handoff-dialog">
+    <form id="handoff-form">
+      <div class="dialog-title"><h2>交接给 Agent</h2><button type="button" data-close="handoff-dialog" aria-label="关闭">×</button></div>
+      <p id="handoff-at" class="dialog-hint"></p>
+      <label class="field">这轮要 Agent 看什么 <span class="secondary">选填</span><textarea id="handoff-note" rows="3" maxlength="2000" placeholder="例如，检查这句字幕是否还挡住人物。"></textarea></label>
+      <label class="visibility"><input id="handoff-image" type="checkbox" checked> 附上当前帧截图</label>
+      <label class="field" id="copy-wrap" hidden>可粘贴到下一轮 Agent 对话<textarea id="copy-text" rows="6" readonly></textarea></label>
+      <div class="dialog-error" id="handoff-error" role="alert"></div>
+      <div class="dialog-actions"><button type="button" data-close="handoff-dialog">关闭</button><button type="submit" class="primary">保存并复制交接</button></div>
+    </form>
+  </dialog>
+  <script src="/canvas-layers.js"></script>
+  <script src="/editor.js"></script>
+</body>
+</html>
