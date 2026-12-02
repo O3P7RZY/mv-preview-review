@@ -1,0 +1,4 @@
+interface:
+  display_name: "MV 预览交接"
+  short_description: "用素材路径搭建视频预览，读取当前帧和图层改动并发布下一版"
+  default_prompt: "用 $mv-preview-review 读取最新交接，或从素材路径建立预览工程。"

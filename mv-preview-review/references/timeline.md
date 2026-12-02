@@ -1,0 +1,37 @@
+# 素材时间线
+
+以下示例把视频作为底层，把图片和字幕叠在其上，并在第 0 秒开始放配乐。把示例路径换成素材目录下实际存在的文件。
+
+```json
+{
+  "schema": 1,
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "layers": [
+    {"id": "shot-01", "kind": "video", "src": "镜头/街景.mp4", "start": 0, "end": 8, "in": 1.5, "volume": 0},
+    {"id": "music", "kind": "audio", "src": "音轨/配乐.wav", "start": 0, "end": 8, "volume": 0.8},
+    {"id": "logo", "kind": "image", "src": "图片/片名.png", "start": 1, "end": 5, "x": 960, "y": 280, "width": 820, "height": 270},
+    {"id": "sub-01", "kind": "text", "text": "转过这条街", "start": 2, "end": 4.5, "x": 960, "y": 915, "size": 62, "color": "#ffffff"}
+  ]
+}
+```
+
+- 时间以秒计，区间包含 `start`，到 `end` 结束。可用 `duration` 延长时间线至最后一层以后。帧率范围是 1 至 120，画布每边范围是 160 至 4096 像素。
+- `layers` 从底到顶绘制。`x`、`y` 是中心点，以画布左上角为原点，向右和向下为正。图片与视频默认在全画幅内等比缩放。也可以指定 `width`、`height`、`opacity` 和 `fit`，其中 `fit` 可填 `contain` 或 `cover`。
+- 音视频可用 `in`、`rate`、`volume` 控制素材入点、播放速度和音量。预览读取所选目录中的资产。播放能力取决于浏览器能否解码相应格式。
+- `id` 用小写字母、数字、连字符或下划线，并以字母或数字开头。发布新版时为同一语义图层保留 `id`，给不同内容的图层分配新 `id`，避免把旧修订套给无关内容。想保留不同版本的资产时，给新素材使用独立文件名。
+- 通用时间线的逐帧按这里的 `fps` 采样时间线。版本区打开独立视频时，预览台使用 FFmpeg 读取视频时间戳并按显示顺序定位媒体帧，包括可变帧率视频。
+## 剪辑命令
+
+先用 `timeline --project 工程ID` 取 `revision` 和片段 ID。用 `timeline --project 工程ID --edit-json 操作文件.json` 提交一项操作。操作文件可包含 `revision`，防止覆盖刚发生的时间线修改。
+
+| `op` | 操作字段 |
+| --- | --- |
+| `add` | `kind` 为 `audio` 或 `video`，`path` 为本地素材路径，`at` 为时间线秒数。视频可将 `mode` 设为 `insert` 以顺延，或设为 `overlay` 以叠加。 |
+| `update` | `id` 和 `fields`。可更改 `start`、`end`、`in`、`volume`、`rate`、`fadeIn`、`fadeOut`。音频支持 `loops`（播放次数）和 `loopLength`（单次时长，单位为时间线秒）。 |
+| `split` | `id` 和片段内部的 `at`。新旧片段会保留切分前的音频播放相位。 |
+| `remove` | `id`。 |
+| `beats` | `bpm`（数字或 `null`）、`offset`（首拍秒数）、`markers`（时间线秒数列表）。 |
+
+导出可用 `export --project 工程ID --format webm --bitrate 8000`。在播放范围内导出时同时提供 `--start` 和 `--end`。需要让预览台跟进时，再使用 `publish`。
