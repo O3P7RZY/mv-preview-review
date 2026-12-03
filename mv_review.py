@@ -19,7 +19,7 @@ from composition import (SAFE_ID, create_project, import_video_project, inspect_
                          manifest_revision, media_directory, number, read_manifest, save_manifest,
                          suggested_folder_name, validate_manifest)
 from library import SOUNDS, VIDEO, Library, build_clip, clean_path_input, decoded_audio, find_ffmpeg, frame_index, mime, still_frame
-from project_progress import PROGRESS_FILENAME, add_progress_parser, run_progress
+from project_progress import PROGRESS_FILENAME, ProgressConflict, add_progress_parser, progress_panel, run_progress
 from renderer import renderer_response
 from review_store import Store, json_text
 from timeline_edit import TimelineConflict, analyze_audio, edit_timeline, timeline_state
@@ -28,7 +28,8 @@ from timeline_export import ExportJobs
 
 ROOT = Path(__file__).resolve().parent
 STATIC = {"index.html", "editor.css", "editor.js", "composition.html", "composition-player.js",
-          "canvas-layers.js", "renderer-bridge.js", "timeline-editor.js", "timeline-editor.css"}
+          "canvas-layers.js", "renderer-bridge.js", "timeline-editor.js", "timeline-editor.css",
+          "collaboration-panel.js", "collaboration-panel.css"}
 ASSET_ID = re.compile(r"[a-f0-9]{64}\.(?:png|jpe?g|webp)\Z")
 CLIP_ID = re.compile(r"c-[a-f0-9]{20}\Z")
 MAX_IMAGE = 32 * 1024 * 1024
@@ -225,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except FileNotFoundError as exc:
             self.json({"error": "路径不存在或文件已移走。" if len(exc.args) < 2 else f"找不到文件：{exc.filename}"}, 404)
-        except TimelineConflict as exc:
+        except (TimelineConflict, ProgressConflict) as exc:
             self.json({"error": str(exc)}, 409)
         except (ValueError, TypeError, OverflowError, sqlite3.IntegrityError, OSError) as exc:
             self.json({"error": str(exc)}, 400)
@@ -260,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({**self.library.scan(project), "watch": self.library.watches(project)})
             if kind == "state":
                 return self.json(self.store.read(project["id"]))
+            if kind == "progress" and len(parts) == 3:
+                return self.json(progress_panel(project))
             if kind == "audio":
                 tracks = self.library.audio_options(project)
                 auto = self.library.soundtrack(project, automatic=True) if project.get("manifest") else None
@@ -379,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
             path = self.store.save_asset(identifier, data, asset_type(data))
             return self.json({"id": path.name, "path": str(path), "name": query.get("name", [path.name])[0][:240]})
         body = self.object()
+        if kind == "progress":
+            return self.json(progress_panel(project, body))
         if kind == "timeline" and project.get("manifest"):
             return self.json(self.timeline(project, edit_timeline(self.library, project, body)))
         if kind == "export" and project.get("manifest"):
@@ -444,7 +449,7 @@ def print_json(value):
 
 
 def progress_location(project):
-    # The review API only reports where progress lives. Agents read it through the progress CLI.
+    # Handoff and review status point to the shared progress file without embedding its contents.
     file = Path(project["root"]) / PROGRESS_FILENAME
     if file.is_file():
         return {"progressFile": str(file), "progressWorkspace": str(file.parent)}

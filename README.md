@@ -9,7 +9,7 @@
 - **逐帧审片**。前进或退回一帧、输入时间或帧号跳转、指定入点与出点循环。独立视频支持固定和可变帧率的帧索引。
 - **对比和调整画面**。修改字幕、替换图片、拖动图层、缩放、隐藏或还原。对已经合成的独立视频，可以添加字幕和图片叠加层。
 - **跟进与交接**。监看本地输出目录，收到新版时可以自动载入。交接包含当前帧、修改记录、素材路径和可选截图。
-- **多 Agent 协作**。从同一份 `mv_project.json` 查看谁在做哪些镜头、上游任务是否完成、候审产物和最新预览版本。
+- **多 Agent 协作**。在预览台的 **协作** 面板查看镜头任务、负责人、阻塞和最新预览版本，直接领取、更新或交接任务。
 - **音视频剪辑与成片导出**。切分、移动、循环音频，设置音量和淡入淡出，检测或手工标记拍点。预览中可插入或叠加视频，整条时间线可按目标码率渲染成 MP4、MOV 或 WebM。
 
 ## 启动
@@ -99,9 +99,20 @@ python -B .\mv_review.py create --assets "D:\视频素材\我的工程" --no-aut
 
 ## 多 Agent 共用工程进度
 
-把同一个可写的视频工程目录交给参与分镜、字幕、混音或总剪的 Agent。目录根部的 `mv_project.json` 保存任务、负责人、依赖、状态、产物路径、备注和最新预览版本。用预览台仓库根目录里的 `mv_review.py` 执行下面的命令。
+把同一个可写的视频工程目录交给参与分镜、字幕、混音或总剪的 Agent。目录根部的 `mv_project.json` 保存任务、镜头或时间段、负责人、依赖、状态、产物路径、备注和最新预览版本。
 
-### 1. 建立共享工程文件
+### 在预览台操作
+
+1. 打开使用共享素材目录的预览工程，点击顶部 **协作**。面板打开时会定期刷新共享进度。首次使用可以从面板直接建立 `mv_project.json`。
+2. 填写自己的 Agent 名称。**新建任务** 时可写明镜头或时间段和前置任务。条件满足的待办可以点 **领取**。
+3. 在自己的任务里点 **更新进度**，修改状态和备注，或登记新增产物。遇到阻塞时设为 **受阻**，说明缺少的素材或决定。需要其他人复核时设为 **待复核**，写明要看的帧或时间。
+4. 点任务卡上的 **生成交接**，预览台会带上共享目录和任务信息。有可用预览帧时还可附上截图。要转交未完成的任务，用 **移交** 记下接手说明并放回待领取。出片后可点 **登记版本**，填写共享目录内的预览文件路径。
+
+### 用命令行操作
+
+需要从 Agent 或脚本操作时，在预览台源码目录运行 `mv_review.py`。
+
+#### 1. 建立共享工程文件
 
 把 `$work` 改成已有的视频工程目录。首次运行 `init` 会在该目录创建 `mv_project.json`。已有进度文件时，用 `show` 读取并继续。用 `add` 登记任务。这里先登记字幕校对，再为总剪添加字幕依赖。
 
@@ -112,7 +123,7 @@ python -B .\mv_review.py progress --workspace $work add --id subtitles --title '
 python -B .\mv_review.py progress --workspace $work add --id final-cut --title '合入字幕并导出' --depends-on subtitles
 ```
 
-### 2. 查看并领取任务
+#### 2. 查看并领取任务
 
 每个 Agent 使用自己稳定且不同的 `--agent` 名称。先用 `show` 看负责人、依赖和当前版本，领取成功后再开工。依赖项须达到 `done`，同一任务一次由一位 Agent 领取。
 
@@ -121,7 +132,7 @@ python -B .\mv_review.py progress --workspace $work show
 python -B .\mv_review.py progress --workspace $work claim --id subtitles --agent captions
 ```
 
-### 3. 更新进度
+#### 3. 更新进度
 
 由任务负责人运行 `update`。尚在处理用 `doing`，受阻用 `blocked` 并写明缺件，有产物可复核用 `review`，达到交付要求后用 `done`。产物路径相对工程目录，`--output` 可重复填写。
 
@@ -129,7 +140,7 @@ python -B .\mv_review.py progress --workspace $work claim --id subtitles --agent
 python -B .\mv_review.py progress --workspace $work update --id subtitles --agent captions --status review --output 'subtitles/zh.srt' --note '请复核 00:12–00:15 的断句'
 ```
 
-### 4. 交接给下一位 Agent
+#### 4. 交接给下一位 Agent
 
 字幕复核完成后，负责人标记 `done`，总剪 Agent 就可以领取下游任务。需要把未完成的任务转给别人时，原负责人先用 `release` 退回待领状态，已登记的备注和产物会保留。接手者重新读取进度并用自己的名字领取。
 

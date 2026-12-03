@@ -27,6 +27,7 @@
   let lastTick = 0;
   let lastFocusKey = "";
   let runtime;
+  let handoffContext;
 
   const editMap = () => (model.edits[model.scope] ||= {});
   const lower = (value, floor, ceiling) => Math.min(ceiling, Math.max(floor, value));
@@ -204,6 +205,7 @@
       stageHint("");
       $("empty-welcome").hidden = false;
       $("watch-folder").disabled = true;
+      setCollaborationProject(null);
       sync("已连接");
       status("可直接导入视频或新建工程");
     }
@@ -218,6 +220,7 @@
     pause();
     model.ready = false;
     model.project = project;
+    setCollaborationProject(project);
     model.library = null;
     model.localSource = null;
     model.late = null;
@@ -1076,7 +1079,9 @@
     if (runtime.dataDirectory) command.push("--data", runtime.dataDirectory);
     command.push("status", "--project", project);
     const lines = [
-      "请用 mv-preview-review skill 读取工程 " + project + " 的交接（修订 " + revision + "），根据当前帧和已保存的改动继续。",
+      revision == null
+        ? "请用 mv-preview-review skill 查看工程 " + project + " 的共享进度并接手。"
+        : "请用 mv-preview-review skill 读取工程 " + project + " 的交接（修订 " + revision + "），根据当前帧和已保存的改动继续。",
       "可直接读取这个 skill 文件。",
       runtime.skill,
       "请用本机 Python 执行以下参数（JSON 数组）读取当前状态。",
@@ -1090,6 +1095,28 @@
     }
     if (note) lines.push("本轮关注 " + note);
     return lines.join("\n");
+  }
+
+  function setCollaborationProject(project) {
+    const button = $("collaboration");
+    if (button) button.disabled = !project || !collaborationPanel;
+    collaborationPanel?.setProject(project);
+  }
+
+  function openHandoff({note = "", workspace = null} = {}) {
+    const withFrame = Boolean(model.ready && model.view);
+    if (!model.project || (!withFrame && !workspace)) return;
+    handoffContext = {id: model.project.id, withFrame, workspace};
+    if (withFrame) pause();
+    $("handoff-at").textContent = withFrame
+      ? model.project.name + " · " + currentVersionText() + " · " + timecode(model.time)
+      : model.project.name + " · 共享工程进度";
+    $("copy-wrap").hidden = true;
+    $("handoff-note").value = note;
+    $("handoff-image").disabled = !withFrame;
+    $("handoff-image").closest("label").hidden = !withFrame;
+    $("handoff-form").querySelector('button[type="submit"]').textContent = withFrame ? "保存并复制交接" : "复制交接";
+    $("handoff-dialog").showModal();
   }
 
   function bindButtons() {
@@ -1385,30 +1412,31 @@
       }
       $("jump-dialog").close();
     });
-    $("handoff").onclick = () => {
-      pause();
-      $("handoff-at").textContent = model.project.name + " · " + currentVersionText() + " · " + timecode(model.time);
-      $("copy-wrap").hidden = true;
-      $("handoff-note").value = "";
-      $("handoff-dialog").showModal();
-    };
+    $("collaboration")?.addEventListener("click", () => collaborationPanel?.open(model.project));
+    $("handoff").onclick = () => openHandoff();
     bindForm("handoff", async () => {
-      clearTimeout(focusTimer);
-      await flushEdits();
-      const value = {...focus(), note: $("handoff-note").value.trim()};
-      const result = await post(rest("handoff"), {focus: value, image: $("handoff-image").checked ? frameImage() : null});
-      lastFocusKey = model.project.id + JSON.stringify(focus());
-      const prompt = handoffPrompt(model.project.id, result.revision, value.note, result.progressWorkspace);
+      const {id, withFrame, workspace} = handoffContext;
+      const note = $("handoff-note").value.trim();
+      let result;
+      if (withFrame) {
+        clearTimeout(focusTimer);
+        await flushEdits();
+        if (model.project?.id !== id || !model.ready) throw new Error("当前工程或画面已切换，请重新打开交接。");
+        const current = focus();
+        result = await post(rest("handoff", id), {focus: {...current, note}, image: $("handoff-image").checked ? frameImage() : null});
+        lastFocusKey = id + JSON.stringify(current);
+      }
+      const prompt = handoffPrompt(id, result?.revision, note, result?.progressWorkspace || workspace);
       $("copy-wrap").hidden = false;
       $("copy-text").value = prompt;
       $("copy-text").select();
       try {
         await navigator.clipboard.writeText(prompt);
-        status("交接已保存，提示已复制。", true);
+        status(withFrame ? "交接已保存，提示已复制。" : "协作交接已复制。", true);
       } catch (error) {
-        status("交接已保存，可复制上面的提示。", true);
+        status(withFrame ? "交接已保存，可复制上面的提示。" : "可手动复制上面的协作交接。", true);
       }
-      sync("交接已保存");
+      if (withFrame) sync("交接已保存");
     });
     $("follow").checked = localStorage.getItem("mvFollow") !== "false";
     $("follow").onchange = () => {
@@ -1474,7 +1502,8 @@
     overlay.addEventListener("pointercancel", event => dragEnd(event, true));
     video.addEventListener("ended", () => { alternateAudio.pause(); renderPlayback(); rememberFocus(); });
     document.addEventListener("keydown", event => {
-      if (document.querySelector("dialog[open]") || event.target.matches("input:not([type=range]),textarea,select,[contenteditable]") ||
+      if (document.querySelector("dialog[open]") || event.target.closest("#collaboration-panel") ||
+        event.target.matches("input:not([type=range]),textarea,select,[contenteditable]") ||
         event.ctrlKey || event.altKey || event.metaKey) return;
       if (event.code === "Space") {
         if (event.target.matches("button")) return;
@@ -1505,6 +1534,7 @@
 
   const timelineEditor = window.createTimelineEditor({api, post, seek: seekTo, flush: flushEdits,
     apply: applyTimeline, openProject: readProjects, focus: rememberFocus});
+  const collaborationPanel = window.createCollaborationPanel?.({api, post, onHandoff: openHandoff});
   start().catch(error => {
     stageHint(error.message);
     sync("连接失败", "error");

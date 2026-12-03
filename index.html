@@ -7,6 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2315372f' stroke='%23316658' stroke-width='2'/%3E%3Cpath d='M12 9.5L23.5 16 12 22.5z' fill='%2370dbbf'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/editor.css">
   <link rel="stylesheet" href="/timeline-editor.css">
+  <link rel="stylesheet" href="/collaboration-panel.css">
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +20,7 @@
     </div>
     <div class="top-actions">
       <span class="sync" id="sync"><span class="sync-dot"></span><span id="sync-text">正在连接</span></span>
+      <button id="collaboration" type="button" aria-controls="collaboration-panel" aria-expanded="false" disabled>协作</button>
       <button id="handoff" type="button" class="primary" disabled>交接给 Agent</button>
       <button id="export-timeline" type="button" class="primary" hidden>导出成片</button>
     </div>
@@ -188,6 +190,83 @@
   </footer>
   <input type="file" id="overlay-image-input" accept="image/png,image/jpeg,image/webp" hidden>
 
+  <aside id="collaboration-panel" class="collab" aria-labelledby="collab-title" hidden>
+    <header class="collab-header">
+      <div class="collab-heading">
+        <h2 id="collab-title">协作进度</h2>
+        <p id="collab-status" role="status"></p>
+      </div>
+      <div class="collab-actions">
+        <button id="collab-refresh" type="button">刷新</button>
+        <button id="collab-close" type="button" class="collab-close" aria-label="关闭协作进度">×</button>
+      </div>
+    </header>
+    <div class="collab-scroll">
+      <p id="collab-location" class="collab-location" hidden></p>
+      <p id="collab-error" class="collab-error" role="alert" hidden></p>
+      <form id="collab-init" class="collab-form collab-empty" hidden>
+        <p>此工程还没有共享进度文件。</p>
+        <label class="collab-field">工程名称<input id="collab-name" type="text" maxlength="100" required></label>
+        <div class="collab-actions"><button type="submit" class="primary">建立共享工程文件</button></div>
+      </form>
+      <div id="collab-content" hidden>
+        <label class="collab-identity collab-field">
+          Agent 名称
+          <input id="collab-agent" type="text" maxlength="100" placeholder="例如 字幕组" autocomplete="off" aria-describedby="collab-agent-help">
+        </label>
+        <p id="collab-agent-help" class="collab-help">用你在工程里的固定名称领取任务、更新进度和登记版本。</p>
+        <section class="collab-version" aria-labelledby="collab-version-title">
+          <div class="collab-section-header">
+            <h3 id="collab-version-title">最新预览版本</h3>
+            <button id="collab-register-version" type="button">登记版本</button>
+          </div>
+          <div id="collab-version-body"></div>
+        </section>
+        <section class="collab-tasks" aria-labelledby="collab-tasks-title">
+          <div class="collab-section-header">
+            <div>
+              <h3 id="collab-tasks-title">制作任务</h3>
+              <p id="collab-task-summary" class="collab-help"></p>
+            </div>
+            <button id="collab-add" type="button" class="primary">新建任务</button>
+          </div>
+          <form id="collab-edit" class="collab-form collab-edit" hidden>
+            <div>
+              <h4 id="collab-edit-title"></h4>
+              <p id="collab-edit-help" class="collab-help"></p>
+            </div>
+            <label class="collab-field" data-collab-field="title">任务名称<input name="title" type="text" maxlength="160"></label>
+            <label class="collab-field" data-collab-field="id">任务 ID <span class="collab-help">留空自动生成</span><input name="id" type="text" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="例如 captions"></label>
+            <label class="collab-field" data-collab-field="segment">镜头或时间段<input name="segment" type="text" maxlength="160" placeholder="例如 02 镜 · 00:12–00:19"></label>
+            <fieldset class="collab-dependencies" data-collab-field="dependsOn">
+              <legend>前置任务</legend>
+              <div id="collab-dependency-options"></div>
+            </fieldset>
+            <label class="collab-field" data-collab-field="status">进度
+              <select name="status">
+                <option value="doing">进行中</option>
+                <option value="blocked">受阻</option>
+                <option value="review">待复核</option>
+                <option value="done">完成</option>
+              </select>
+            </label>
+            <label class="collab-field" data-collab-field="label">版本名称<input name="label" type="text" maxlength="160" placeholder="例如 预览 v4"></label>
+            <label class="collab-field" data-collab-field="path">预览文件路径<input name="path" type="text" placeholder="例如 renders/preview-v4.mp4"></label>
+            <label class="collab-field" data-collab-field="outputs">新增产物<span class="collab-help">每行一个工程内路径</span><textarea name="outputs" rows="2" placeholder="例如 subtitles/zh.srt"></textarea></label>
+            <label class="collab-field" data-collab-field="note"><span id="collab-note-label">进度备注</span><textarea name="note" rows="3" maxlength="1500"></textarea></label>
+            <p id="collab-stale" class="collab-help" hidden>共享进度已变更，输入仍保留。请核对最新任务后继续。</p>
+            <div class="collab-actions collab-form-actions">
+              <button id="collab-rebase" type="button" hidden>保留输入并使用最新修订</button>
+              <button id="collab-cancel" type="button">取消</button>
+              <button id="collab-save" type="submit" class="primary">保存</button>
+            </div>
+          </form>
+          <div id="collab-task-list" class="collab-task-list"></div>
+        </section>
+      </div>
+    </div>
+  </aside>
+
   <dialog id="create-dialog">
     <form id="create-form">
       <div class="dialog-title"><h2>新建预览工程</h2><button type="button" data-close="create-dialog" aria-label="关闭">×</button></div>
@@ -355,6 +434,7 @@
   </dialog>
   <script src="/canvas-layers.js"></script>
   <script src="/timeline-editor.js"></script>
+  <script src="/collaboration-panel.js"></script>
   <script src="/editor.js"></script>
 </body>
 </html>
