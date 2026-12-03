@@ -57,6 +57,19 @@ def error_text(data):
     return data.decode("utf-8", errors="replace")
 
 
+@lru_cache(maxsize=8)
+def graph_script_option(ffmpeg):
+    # FFmpeg 7 deprecated -filter_complex_script and later releases removed it; "-/filter_complex FILE"
+    # (FFmpeg 7+) reads the option value from a file. Older builds only know the script option.
+    try:
+        result = subprocess.run([ffmpeg, "-hide_banner", "-h", "full"], capture_output=True, timeout=20,
+                                creationflags=NO_WINDOW)
+        listing = result.stdout + result.stderr
+    except (OSError, subprocess.SubprocessError):
+        listing = b""
+    return ("-filter_complex_script",) if b"-filter_complex_script" in listing else ("-/filter_complex",)
+
+
 @lru_cache(maxsize=512)
 def streams(ffmpeg, path, modified):
     result = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", *media_input(path)],
@@ -153,14 +166,23 @@ def preferred_font():
         if not path.is_file():
             raise ValueError("MV_PREVIEW_FONT 必须指向字体文件。")
         return path
-    windows = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    options = (
-        windows / "msyhbd.ttc", windows / "segoeuib.ttf",
+    options = []
+    if os.name == "nt":
+        windows = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+        options += [windows / "msyhbd.ttc", windows / "msyh.ttc", windows / "simhei.ttf", windows / "segoeuib.ttf"]
+    options += [
         Path("/System/Library/Fonts/PingFang.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-    )
-    return next((path for path in options if path.is_file()), None)
+    ]
+    for path in options:
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
 
 
 def tempo_filters(rate):
@@ -350,10 +372,17 @@ class TimelineGraph:
             self.picture(layer)
         self.sound(layer)
 
-    def command(self, format_name, bitrate, destination):
+    def command(self, format_name, bitrate, destination, size=None, rate=None):
         count = len(self.audio)
+        output = ["setpts=PTS-STARTPTS"]
+        if rate:
+            output.append(f"fps=fps={Fraction(str(rate)).limit_denominator(1001000)}")
+        # Convert RGB with the BT.709 matrix and tag the file, so players don't shift reds and greens.
+        output.append((f"scale={size[0]}:{size[1]}:flags=lanczos:" if size else "scale=")
+                      + "out_color_matrix=bt709:out_range=tv")
         self.filters.append(
-            self.video + "setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[video]"
+            self.video + ",".join(output) + ",pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p,"
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709[video]"
         )
         self.filters.append(
             "".join(self.audio) + f"amix=inputs={count}:duration=first:dropout_transition=0:normalize=0,"
@@ -366,11 +395,31 @@ class TimelineGraph:
         return [
             self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:2", "-nostats",
             "-filter_complex_threads", "2", *input_args,
-            "-filter_complex_script", script.name, "-map", "[video]", "-map", "[audio]",
+            *graph_script_option(self.ffmpeg), script.name, "-map", "[video]", "-map", "[audio]",
             "-t", seconds(self.length), "-c:v", video, "-b:v", f"{bitrate}k", *options,
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
             "-c:a", audio, "-b:a", "192k" if audio == "aac" else "160k",
             "-f", format_name, str(destination),
         ]
+
+
+class ExportCancelled(Exception):
+    pass
+
+
+RESOLUTIONS = ("source", "720", "1080", "1440", "2160")
+
+
+def output_size(width, height, resolution):
+    # Resolution names the short side, so portrait timelines stay portrait (1080 → 1080×1920).
+    if resolution in (None, "source"):
+        return None
+    short = int(resolution)
+    if width >= height:
+        size = (round(width * short / height / 2) * 2, short)
+    else:
+        size = (short, round(height * short / width / 2) * 2)
+    return None if size == (width, height) else size
 
 
 def default_output(store):
@@ -449,6 +498,7 @@ class ExportJobs:
         self.library = library
         self.output_directory = Path(output_directory or default_output(library.store)).resolve()
         self.jobs = {}
+        self.processes = {}
         self.lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mv-export")
 
@@ -471,6 +521,17 @@ class ExportJobs:
         stem = filename_stem(default_name + "_导出" if requested_name is None else requested_name, format_name)
         manifest = read_manifest(project)
         duration = manifest["duration"]
+        resolution = str(body.get("resolution") or "source")
+        if resolution not in RESOLUTIONS:
+            raise ValueError("分辨率请选择 原始、720p、1080p、1440p 或 4K。")
+        rate = body.get("fps")
+        if rate in (None, "", "source"):
+            rate = None
+        else:
+            rate = number(rate if isinstance(rate, (int, float)) else float(rate), "输出帧率", 1, 120)
+            if abs(rate - manifest["fps"]) < 1e-6:
+                rate = None
+        size = output_size(manifest["width"], manifest["height"], resolution)
         start = number(body.get("start", 0), "导出起点", 0, duration)
         end = number(body.get("end", duration), "导出终点", start, duration)
         if end - start + 1e-8 < 1 / manifest["fps"]:
@@ -479,18 +540,31 @@ class ExportJobs:
         identifier = uuid.uuid4().hex
         job = {"id": identifier, "project": project["id"], "status": "queued", "progress": 0,
                "format": format_name, "bitrate": int(bitrate), "filename": stem + "." + format_name,
+               "size": list(size or (manifest["width"], manifest["height"])), "fps": rate or manifest["fps"],
                "path": None, "error": None}
         with self.lock:
             if any(item["project"] == project["id"] and item["status"] in ("queued", "running")
                    for item in self.jobs.values()):
                 raise ValueError("这个工程已有正在导出的任务。")
-            finished = [key for key, item in self.jobs.items() if item["status"] in ("completed", "failed")]
+            finished = [key for key, item in self.jobs.items() if item["status"] in ("completed", "failed", "cancelled")]
             for expired in finished[:-31]:
                 del self.jobs[expired]
             self.jobs[identifier] = job
             result = dict(job)
-        self.executor.submit(self._run, job, project, manifest, state, ffmpeg, start, end, stem)
+        self.executor.submit(self._run, job, project, manifest, state, ffmpeg, start, end, stem, size, rate)
         return result
+
+    def cancel(self, project_id, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job or job["project"] != project_id:
+                raise FileNotFoundError("找不到这个导出任务。")
+            if job["status"] in ("queued", "running"):
+                job["cancelRequested"] = True
+                process = self.processes.get(job_id)
+                if process and process.poll() is None:
+                    process.terminate()
+            return dict(job)
 
     def status(self, project_id, job_id):
         with self.lock:
@@ -512,7 +586,10 @@ class ExportJobs:
         with self.lock:
             job.update(fields)
 
-    def _run(self, job, project, manifest, state, ffmpeg, start, end, stem):
+    def _run(self, job, project, manifest, state, ffmpeg, start, end, stem, size=None, rate=None):
+        if job.get("cancelRequested"):
+            self._update(job, status="cancelled")
+            return
         self._update(job, status="running")
         try:
             self.output_directory.mkdir(parents=True, exist_ok=True)
@@ -523,7 +600,7 @@ class ExportJobs:
                 graph = TimelineGraph(ffmpeg, manifest, start, end, directory)
                 for layer in effective_layers(self.library, project, manifest, state):
                     graph.add(layer)
-                command = graph.command(format_name, job["bitrate"], rendering)
+                command = graph.command(format_name, job["bitrate"], rendering, size, rate)
                 failure = self._encode(command, directory, job, end - start)
                 if failure and "permission denied" in failure.casefold() and (
                         str(rendering).casefold() in failure.casefold() or "error opening output" in failure.casefold()):
@@ -541,6 +618,8 @@ class ExportJobs:
                     raise ValueError("FFmpeg 未生成成片。")
                 destination = place_output(rendering, self.output_directory, stem, format_name)
             self._update(job, status="completed", progress=100, filename=destination.name, path=str(destination))
+        except ExportCancelled:
+            self._update(job, status="cancelled", error=None)
         except Exception as exc:
             self._update(job, status="failed", error=str(exc) or exc.__class__.__name__)
 
@@ -549,6 +628,11 @@ class ExportJobs:
         progress = 0
         with subprocess.Popen(command, cwd=directory, stdout=stdout, stderr=subprocess.PIPE,
                               creationflags=NO_WINDOW) as process:
+            with self.lock:
+                self.processes[job["id"]] = process
+                cancelled = job.get("cancelRequested")
+            if cancelled:
+                process.terminate()
             for line in process.stderr:
                 key, delimiter, value = line.partition(b"=")
                 if key == b"out_time_us" and value.strip().lstrip(b"-").isdigit():
@@ -558,6 +642,12 @@ class ExportJobs:
                         self._update(job, progress=progress)
                 elif not delimiter or not re.fullmatch(rb"(?:stream_\d+_\d+_)?[a-z_]+", key):
                     errors.append(line)
-            if process.wait():
+            code = process.wait()
+            with self.lock:
+                self.processes.pop(job["id"], None)
+                cancelled = job.get("cancelRequested")
+            if cancelled:
+                raise ExportCancelled()
+            if code:
                 return error_text(b"".join(errors)[-6000:]).strip()
         return None

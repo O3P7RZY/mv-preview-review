@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import subprocess
+import wave
+from functools import lru_cache
 from pathlib import Path
 
 from library import VIDEO, build_clip, clean_path_input, find_ffmpeg, hash_id, stamp
@@ -86,6 +88,19 @@ def _probe_media_stderr(path, missing_message="自动安排视频或音频需要
 
 
 def duration(path, kind=None):
+    path = Path(path)
+    return _cached_duration(path, kind, stamp(path))
+
+
+@lru_cache(maxsize=256)
+def _cached_duration(path, kind, _version):
+    if kind == "audio" and path.suffix.lower() == ".wav":
+        # FFmpeg's human-readable Duration line rounds to centiseconds.
+        try:
+            with wave.open(str(path), "rb") as audio:
+                return audio.getnframes() / audio.getframerate()
+        except (EOFError, wave.Error):
+            pass
     stderr = _probe_media_stderr(path)
     match = re.search(rb"Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
     if not match:
@@ -242,6 +257,8 @@ def validate_manifest(root, raw, *, managed=None):
             layer["in"] = number(item.get("in", 0), f"{key} 素材入点", 0, MAX_TIMELINE)
             layer["volume"] = number(item.get("volume", 1), f"{key} 音量", 0, 1)
             layer["rate"] = number(item.get("rate", 1), f"{key} 速度", 0.25, 4)
+            if "sourceDuration" in item:
+                layer["sourceDuration"] = number(item["sourceDuration"], f"{key} 素材时长", 0.001, math.inf)
             clip_length = high - low
             envelope_offset = number(item.get("envelopeOffset", 0), f"{key} 淡变起点", 0, MAX_TIMELINE)
             envelope_length = number(item.get("envelopeLength", clip_length), f"{key} 淡变总长",
@@ -251,7 +268,7 @@ def validate_manifest(root, raw, *, managed=None):
             for field, label in (("fadeIn", "淡入"), ("fadeOut", "淡出")):
                 if field in item:
                     layer[field] = number(item[field], f"{key} {label}", 0, envelope_length + 1e-6)
-            if kind == "audio" and {"loops", "loopLength", "loopPhase"} & item.keys():
+            if kind == "audio" and {"loops", "loopLength", "loopPhase", "loopOffset"} & item.keys():
                 loops = number(item.get("loops", 1), f"{key} 循环次数", 1, 100)
                 if int(loops) != loops:
                     raise ValueError("循环次数必须为整数。")
@@ -260,6 +277,11 @@ def validate_manifest(root, raw, *, managed=None):
                 if phase >= period:
                     raise ValueError("循环偏移必须小于单次长度。")
                 layer.update(loops=int(loops), loopLength=period, loopPhase=phase)
+                if "loopOffset" in item:
+                    offset = number(item["loopOffset"], f"{key} 循环窗口偏移", 0, MAX_TIMELINE * 100)
+                    if min((offset - phase) % period, (phase - offset) % period) > 1e-7:
+                        raise ValueError("循环窗口偏移与素材播放位置不一致。")
+                    layer["loopOffset"] = offset
         if kind in ("image", "video"):
             for k, default, a, b in [("x", width / 2, -8192, 8192), ("y", height / 2, -8192, 8192),
                                      ("width", width, 1, 8192), ("height", height, 1, 8192),
@@ -323,7 +345,9 @@ def unique_project_id(library, prefix, *parts):
 
 def suggested_folder_name(root):
     name = root.name.strip()
-    if name.casefold() in GENERIC_FOLDER_NAMES and root.parent.name.strip():
+    # "output", "output_v2", "renders-3" … describe the folder's role, not the project.
+    generic = re.sub(r"[\s_-]*v?\d+\Z", "", name, flags=re.I).casefold()
+    if generic in GENERIC_FOLDER_NAMES and root.parent.name.strip():
         return root.parent.name.strip()[:100]
     return (name or str(root))[:100]
 

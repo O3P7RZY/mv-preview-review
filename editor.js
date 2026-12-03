@@ -21,8 +21,11 @@
   let editTimer;
   let edition = Promise.resolve();
   let seekGeneration = null;
+  let seekTask;
+  let playRequest = 0;
   let targetFrame = null;
   let heldFrame = null;
+  let seekingFrame = null;   // frame of the seek in flight, so quick repeated steps don't start from a stale frame
   let feedbackUntil = 0;
   let lastTick = 0;
   let lastFocusKey = "";
@@ -338,7 +341,7 @@
     model.time = 0;
     model.frame = 0;
     model.fps = null;
-    heldFrame = targetFrame = null;
+    heldFrame = targetFrame = seekingFrame = null;
     model.late = model.late?.key === (view.clip?.id || "timeline") ? null : model.late;
     renderVersions();
     renderLayers(true);
@@ -568,21 +571,28 @@
     await seekFrame(frame);
   }
 
-  async function seekFrame(frame) {
-    if (!model.ready) return;
+  function seekFrame(frame) {
+    if (!model.ready) return Promise.resolve();
     pause();
     targetFrame = lower(frame, 0, (model.pts?.length || model.count) - 1);
     const token = model.generation;
-    if (seeking()) return;
+    if (seeking()) return seekTask;
     seekGeneration = token;
+    seekTask = runSeek(token);
+    return seekTask;
+  }
+
+  async function runSeek(token) {
     try {
       while (targetFrame != null && token === model.generation) {
         const requested = targetFrame;
         targetFrame = null;
+        seekingFrame = requested;
         const time = frameTime(requested);
         if (isTimeline()) {
           await model.bridge.seek(time);
         } else {
+          seekAlternateAudio(time);
           await seekVideo(time, requested, token);
         }
         if (token === model.generation) {
@@ -594,7 +604,10 @@
     } catch (error) {
       if (token === model.generation) status(error.message, true);
     } finally {
-      if (seekGeneration === token) seekGeneration = null;
+      if (seekGeneration === token) {
+        seekGeneration = null;
+        seekingFrame = null;
+      }
       if (token === model.generation) {
         if (model.deferredIndex) {
           const index = model.deferredIndex;
@@ -631,27 +644,38 @@
   function step(by) {
     if (!model.ready || (!isTimeline() && !model.pts)) return;
     const location = playing() ? (isTimeline() ? model.bridge.playback().time : video.currentTime - model.videoOrigin) : model.time;
-    const value = targetFrame ?? heldFrame ?? frameAt(location);
+    const value = playing() ? frameAt(location) : targetFrame ?? seekingFrame ?? heldFrame ?? frameAt(location);
     return seekFrame(value + by);
   }
 
   async function togglePlay() {
     if (!model.ready) return;
+    const requested = ++playRequest;
     if (playing()) {
       pause();
       rememberFocus();
       return;
     }
-    if (seeking()) return;
+    const generation = model.generation;
+    const current = () => requested === playRequest && generation === model.generation && model.ready;
+    while (seeking() && current()) await seekTask;
+    if (!current()) return;
     const [begin, end] = model.range;
     if ($("loop").checked && begin != null && end != null && (model.time < begin || model.time >= end)) await seekTo(begin);
+    if (!current()) return;
     if (isTimeline()) model.bridge.play();
     else {
       if (video.ended || !inspection.hidden) await seekFrame(0);
+      if (!current()) return;
+      if (seekAlternateAudio(model.time) && alternateAudio.seeking) {
+        await waitFor(alternateAudio, "seeked", 6000, () => !alternateAudio.seeking);
+      }
+      if (!current() || seeking()) return;
       heldFrame = null;
       await video.play();
-      alignAlternateAudio(true);
+      if (current()) alignAlternateAudio();
     }
+    if (!current()) return;
     heldFrame = null;
     renderPlayback();
   }
@@ -735,7 +759,7 @@
       if (heldFrame == null) model.time = model.info.time;
     } else if (heldFrame == null) {
       model.time = Math.max(0, video.currentTime - model.videoOrigin);
-      if (playing()) alignAlternateAudio(false);
+      if (playing()) alignAlternateAudio();
     }
     const [begin, end] = model.range;
     if (playing() && $("loop").checked && begin != null && end != null && model.time >= end) {
@@ -747,21 +771,57 @@
 
   function audioButton() {
     $("sound-settings").textContent = model.audio.mode === "mute" ? "音频 · 静音" :
-      model.audio.mode === "file" ? "音频 · 本地" : "音频 · 自动";
-    $("sound-settings").title = model.audio.path || "选择预览音轨";
+      model.audio.mode === "file" ? "音频 · 已替换" : "音频 · 自动";
+    $("sound-settings").title = model.audio.mode === "file"
+      ? "本地文件替换工程音轨：" + model.audio.path : "选择工程音频来源";
+    const restore = $("restore-timeline-audio");
+    if (restore) restore.hidden = !model.project?.composition || model.audio.mode === "auto";
   }
 
-  function alignAlternateAudio(start) {
-    if (model.audio.mode !== "file" || !alternateAudio.hasAttribute("src") || !Number.isFinite(alternateAudio.duration)) return;
-    const time = video.currentTime - model.videoOrigin + (model.view?.clip?.start ?? 0);
-    if (time < 0 || time >= alternateAudio.duration) {
+  async function chooseAudio(mode, path = "") {
+    const project = model.project;
+    const old = model.audio;
+    const next = await post(rest("audio", project.id), {mode, path});
+    if (model.project !== project) return;
+    model.audio = next;
+    audioButton();
+    if (model.view && (old.mode !== next.mode || old.path !== next.path)) {
+      await openView(model.view, {time: model.time, selected: model.selected});
+    }
+    status(next.mode === "auto" ? "正在使用工程音轨。" : "已应用音频设置。", true);
+  }
+
+  function alternateAudioTime(videoTime) {
+    if (model.audio.mode !== "file" || !alternateAudio.hasAttribute("src")) return null;
+    const time = videoTime + (model.view?.clip?.start ?? 0);
+    return time >= 0 && (!Number.isFinite(alternateAudio.duration) || time < alternateAudio.duration) ? time : null;
+  }
+
+  function seekAlternateAudio(videoTime) {
+    const time = alternateAudioTime(videoTime);
+    if (time == null) return false;
+    alternateAudio.pause();
+    if (Math.abs(alternateAudio.currentTime - time) > 0.0005) alternateAudio.currentTime = time;
+    return true;
+  }
+
+  function alignAlternateAudio() {
+    const time = alternateAudioTime(video.currentTime - model.videoOrigin);
+    if (time == null) {
       alternateAudio.pause();
       return;
     }
-    if (start || Math.abs(alternateAudio.currentTime - time) > 0.23) alternateAudio.currentTime = time;
+    if (!Number.isFinite(alternateAudio.duration) || alternateAudio.seeking) return;
+    if (Math.abs(alternateAudio.currentTime - time) > 0.23) {
+      alternateAudio.currentTime = time;
+      return;
+    }
     if (alternateAudio.paused && !model.audioStarting) {
       model.audioStarting = true;
-      alternateAudio.play().catch(error => status("本地音频播放失败：" + error.message, true))
+      const generation = model.generation;
+      alternateAudio.play().catch(error => {
+        if (error.name !== "AbortError" && generation === model.generation) status("本地音频播放失败：" + error.message, true);
+      })
         .finally(() => { model.audioStarting = false; });
     }
   }
@@ -1316,8 +1376,8 @@
       const mode = $("audio-mode").value;
       $("audio-file-row").hidden = mode !== "file";
       $("audio-path").required = mode === "file";
-      $("audio-tip").textContent = mode === "file" ? "选择本机文件做预览音轨。" :
-        mode === "mute" ? "静音预览保留播放和逐帧检查。" : "优先使用时间线指定的音轨或视频内嵌音轨。";
+      $("audio-tip").textContent = mode === "file" ? "播放此文件时会盖过时间线音频及视频内嵌音轨。" :
+        mode === "mute" ? "关闭工程声音。" : "混合时间线上的音频片段与视频内嵌音轨。";
     }
     $("sound-settings").onclick = () => fileAction(async () => {
       pause();
@@ -1340,15 +1400,14 @@
       }
     });
     bindForm("audio", async () => {
-      const old = model.audio;
-      model.audio = await post(rest("audio"), {mode: $("audio-mode").value, path: $("audio-path").value.trim()});
-      audioButton();
+      await chooseAudio($("audio-mode").value, $("audio-path").value.trim());
       $("audio-dialog").close();
-      if (model.view && (old.mode !== model.audio.mode || old.path !== model.audio.path)) {
-        await openView(model.view, {time: model.time, selected: model.selected});
-      }
-      status("已应用预览音频设置", true);
     });
+    $("restore-timeline-audio")?.addEventListener("click", () => fileAction(async () => {
+      if (model.audio.mode === "auto") return;
+      pause();
+      await chooseAudio("auto");
+    }));
     for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => $(button.dataset.close).close();
     for (const [button, field] of [["browse-assets", "asset-folder"], ["browse-watch", "watch-path"]]) {
       $(button).onclick = () => fileAction(async () => {
@@ -1512,10 +1571,92 @@
       } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         fileAction(() => step((event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 10 : 1)));
+      } else if (model.ready && (event.key === "Home" || event.key === "End")) {
+        event.preventDefault();
+        fileAction(() => seekFrame(event.key === "Home" ? 0 : (model.pts?.length || model.count) - 1));
       }
     });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") flushEdits().catch(() => {});
+    });
+    bindFileDrop();
+  }
+
+  // ---------- 把文件拖进窗口 ----------
+  function upload(url, file, progress) {
+    // The browser only hands over file contents, not paths, so dropped files are streamed to the local server.
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open("POST", url);
+      request.setRequestHeader("Content-Type", "application/octet-stream");
+      request.upload.onprogress = event => {
+        if (event.lengthComputable) progress?.(Math.floor(event.loaded / event.total * 100));
+      };
+      request.onload = () => {
+        let body = {};
+        try { body = JSON.parse(request.responseText || "{}"); } catch {}
+        if (request.status >= 200 && request.status < 300) resolve(body);
+        else reject(new Error(body.error || "上传失败（" + request.status + "）"));
+      };
+      request.onerror = () => reject(new Error("上传失败，请检查预览台是否还在运行。"));
+      request.send(file);
+    });
+  }
+
+  function bindFileDrop() {
+    const overlay = $("drop-overlay");
+    let depth = 0;
+    let dropping = false;
+    const carriesFiles = event => [...(event.dataTransfer?.types || [])].includes("Files");
+    const hide = () => { depth = 0; overlay.hidden = true; };
+    window.addEventListener("dragenter", event => {
+      if (!carriesFiles(event) || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      depth += 1;
+      const editing = !$("editor-timeline").hidden;
+      $("drop-title").textContent = editing ? "松开即可加入时间线" : "松开即可建立剪辑工程";
+      $("drop-hint").textContent = editing
+        ? "视频、音频、图片放到松手处（拖到时间线上）或播放头位置；SRT / LRC 导入为歌词字幕。"
+        : "拖入一个视频，自动建立可剪辑的时间线工程。";
+      overlay.hidden = false;
+    });
+    window.addEventListener("dragover", event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = document.querySelector("dialog[open]") || dropping ? "none" : "copy";
+    });
+    window.addEventListener("dragleave", event => {
+      if (!carriesFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) hide();
+    });
+    window.addEventListener("drop", async event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      hide();
+      if (document.querySelector("dialog[open]") || dropping) return;
+      const files = [...event.dataTransfer.files];
+      if (!files.length) return;
+      const overTimeline = event.target instanceof Element && event.target.closest("#timeline-scroll");
+      dropping = true;
+      try {
+        await flushEdits();
+        if (await timelineEditor.dropFiles(files, overTimeline ? event.clientX : null, upload)) return;
+        const video = files.find(file => /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(file.name));
+        if (!video) {
+          status("先打开或建立剪辑工程，再拖入音频、图片或字幕。也可以直接拖入一个视频。", true);
+          return;
+        }
+        const stored = await upload("/api/upload-video?name=" + encodeURIComponent(video.name), video,
+          percent => status(`正在导入 ${video.name} ${percent}%`, true));
+        const result = await post("/api/projects/import-video", {path: stored.path, name: "", mode: "timeline"});
+        await readProjects(result.id);
+        status("已导入视频并建立剪辑工程 · " + result.name, true);
+      } catch (error) {
+        status(error.message, true);
+      } finally {
+        dropping = false;
+      }
     });
   }
 

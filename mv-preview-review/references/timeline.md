@@ -30,10 +30,14 @@
 
 | `op` | 操作字段 |
 | --- | --- |
-| `add` | `kind` 为 `audio` 或 `video`，`path` 为本地素材路径，`at` 为时间线秒数。视频可将 `mode` 设为 `insert` 以顺延，或设为 `overlay` 以叠加。 |
-| `update` | `id` 和 `fields`。可更改 `start`、`end`、`in`、`volume`、`rate`、`fadeIn`、`fadeOut`。音频支持 `loops`（播放次数）和 `loopLength`（单次时长，单位为时间线秒）。 |
+| `add` | `kind` 为 `audio`、`video` 或 `image`，`path` 为本地素材路径，`at` 为时间线秒数。视频可将 `mode` 设为 `insert` 以顺延，或设为 `overlay` 以叠加。图片可用 `length` 指定秒数（默认 3）。 |
+| `update` | `id` 和 `fields`。音视频可更改 `start`、`end`、`in`、`volume`、`rate`、`fadeIn`、`fadeOut`；音频还支持 `loops`（播放次数）和 `loopLength`（单次时长，单位为时间线秒）。文字和图片只能改 `start`、`end`。 |
+| `trim` | `id`、`edge`（`start` 或 `end`）和 `at`：把片段的开头或结尾移到 `at`。 |
 | `split` | `id` 和片段内部的 `at`。新旧片段会保留切分前的音频播放相位。 |
 | `remove` | `id`。 |
+| `subtitles` | 导入歌词或字幕：`path`（本地 SRT / LRC）或 `content`（文件文字，配合 `name` 判断格式）；`mode` 为 `replace`（替换之前导入的字幕，默认）、`append` 或 `clear`；可选 `offset`（整体偏移秒数）和 `skipNotes`（默认跳过只有方括号的标注行）。每句成为 `id` 以 `sub-` 开头的文字图层。 |
 | `beats` | `bpm`（数字或 `null`）、`offset`（首拍秒数）、`markers`（时间线秒数列表）。 |
 
-导出可用 `export --project 工程ID --format webm --bitrate 8000`。在播放范围内导出时同时提供 `--start` 和 `--end`。需要让预览台跟进时，再使用 `publish`。
+导出可用 `export --project 工程ID --format webm --bitrate 8000`。在播放范围内导出时同时提供 `--start` 和 `--end`。`--resolution` 指定短边像素（`720`、`1080`、`1440`、`2160`），`--fps` 指定输出帧率，例如 4K 24fps 成片用 `--resolution 2160 --fps 24 --bitrate 60000`。需要让预览台跟进时，再使用 `publish`。
+
+时间线上的全部文字图层（含预览台里改过的字）可在预览台导出为 SRT，也可直接读取 `http://127.0.0.1:端口/api/工程ID/subtitles.srt`。

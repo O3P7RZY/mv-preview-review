@@ -1,6 +1,10 @@
 import argparse
 import base64
+import hashlib
 import json
+import os
+import subprocess
+import tempfile
 import re
 import shutil
 import sqlite3
@@ -13,26 +17,30 @@ import webbrowser
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from composition import (SAFE_ID, create_project, import_video_project, inspect_folder, layer_path,
+from composition import (AUDIO, IMAGES, SAFE_ID, create_project, import_video_project, inspect_folder, layer_path,
                          manifest_revision, media_directory, number, read_manifest, save_manifest,
                          suggested_folder_name, validate_manifest)
-from library import SOUNDS, VIDEO, Library, build_clip, clean_path_input, decoded_audio, find_ffmpeg, frame_index, mime, still_frame
+from library import (SOUNDS, VIDEO, Library, build_clip, clean_path_input, decoded_audio, find_ffmpeg,
+                     frame_index, mime, seekable_flac, still_frame)
 from project_progress import PROGRESS_FILENAME, ProgressConflict, add_progress_parser, progress_panel, run_progress
 from renderer import renderer_response
 from review_store import Store, json_text
-from timeline_edit import TimelineConflict, analyze_audio, edit_timeline, timeline_state
+from subtitles import SUBTITLE_FILES, export_srt
+from timeline_edit import TimelineConflict, analyze_audio, edit_timeline, timeline_session_state, timeline_state
 from timeline_export import ExportJobs
 
 
 ROOT = Path(__file__).resolve().parent
 STATIC = {"index.html", "editor.css", "editor.js", "composition.html", "composition-player.js",
           "canvas-layers.js", "renderer-bridge.js", "timeline-editor.js", "timeline-editor.css",
-          "collaboration-panel.js", "collaboration-panel.css"}
+          "collaboration-panel.js", "collaboration-panel.css", "studio.css"}
 ASSET_ID = re.compile(r"[a-f0-9]{64}\.(?:png|jpe?g|webp)\Z")
 CLIP_ID = re.compile(r"c-[a-f0-9]{20}\Z")
 MAX_IMAGE = 32 * 1024 * 1024
+MAX_UPLOAD = 20 * 1024 ** 3
+UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 
 
 def asset_type(data):
@@ -105,7 +113,7 @@ def local_picker(kind=None):
             root.attributes("-topmost", True)
             try:
                 if kind:
-                    label, extensions = ("音频", SOUNDS) if kind == "audio" else ("视频", VIDEO)
+                    label, extensions = {"audio": ("音频", SOUNDS), "subtitle": ("字幕", SUBTITLE_FILES)}.get(kind, ("视频", VIDEO))
                     selected = filedialog.askopenfilename(
                         parent=root,
                         title=f"选择本地{label}",
@@ -192,6 +200,45 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("提交的内容为空或超过大小上限。")
         return self.rfile.read(count)
 
+    def receive_upload(self, folder, query, extensions, keep_name=False):
+        """Stream a dropped file to disk (hash-named, so repeated drops reuse one copy)."""
+        name = Path(query.get("name", [""])[0]).name
+        suffix = Path(name).suffix.lower()
+        if suffix not in extensions:
+            self.close_connection = True
+            raise ValueError("不支持这种文件：" + (name or "未命名"))
+        count = int(self.headers.get("Content-Length", "0"))
+        if not 0 < count <= MAX_UPLOAD:
+            self.close_connection = True
+            raise ValueError("文件为空或超过 20 GB。")
+        folder.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        handle, temporary = tempfile.mkstemp(dir=folder, prefix=".upload-")
+        try:
+            with os.fdopen(handle, "wb") as output:
+                remaining = count
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        self.close_connection = True
+                        raise ValueError("文件上传中断，请重新拖入。")
+                    output.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+            key = digest.hexdigest()[:20]
+            if keep_name:
+                stem = UNSAFE_NAME.sub("_", Path(name).stem).strip(" .")[:120] or "video"
+                final = folder / key / (stem + suffix)
+                final.parent.mkdir(exist_ok=True)
+            else:
+                final = folder / (key + suffix)
+            if final.is_file() and final.stat().st_size == count:
+                return final
+            os.replace(temporary, final)
+            return final
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
     def object(self):
         data = json.loads(self.body(3 * 1024 * 1024))
         if not isinstance(data, dict):
@@ -272,9 +319,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(read_manifest(project))
             if kind == "timeline" and project.get("manifest"):
                 if len(parts) == 3:
-                    return self.json(self.timeline(project))
+                    session = query.get("clientId", [None])[0]
+                    return self.json(self.timeline(project, timeline_session_state(self.library, project, session)))
                 if len(parts) == 5 and parts[3] == "waveform":
                     return self.json(analyze_audio(project, require_id(parts[4])))
+            if kind == "subtitles.srt" and project.get("manifest"):
+                patches = self.store.read(project["id"])["edits"].get("timeline", {})
+                data = ("\ufeff" + export_srt(read_manifest(project), patches)).encode("utf-8")
+                name = UNSAFE_NAME.sub("_", project["name"]).strip(" .") or "subtitles"
+                disposition = "attachment; filename=\"subtitles.srt\"; filename*=UTF-8''" + quote(name + ".srt")
+                self.response(200, "application/x-subrip; charset=utf-8", len(data), [("Content-Disposition", disposition)])
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
             if kind == "export" and len(parts) == 4:
                 return self.json(self.exports.status(project["id"], parts[3]))
             if kind == "index" and len(parts) == 4:
@@ -336,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
         raise FileNotFoundError
 
     def serve_sound(self, path, data):
-        if path.suffix.lower() == ".flac" or not find_ffmpeg():
+        if (path.suffix.lower() == ".flac" and seekable_flac(path, data)) or not find_ffmpeg():
             return self.content(data, mime(path)) if data is not None else self.file(path)
         return self.file(decoded_audio(self.store, path, data))
 
@@ -347,9 +404,9 @@ class Handler(BaseHTTPRequestHandler):
                 "edits": edits if edits is not None else self.store.read(project["id"])["edits"].get("timeline", {})}
 
     def post(self, parts, query):
-        if parts in (["api", "pick-directory"], ["api", "pick-audio"], ["api", "pick-video"]):
+        if parts in (["api", "pick-directory"], ["api", "pick-audio"], ["api", "pick-video"], ["api", "pick-subtitle"]):
             self.object()
-            kind = {"pick-audio": "audio", "pick-video": "video"}.get(parts[-1])
+            kind = {"pick-audio": "audio", "pick-video": "video", "pick-subtitle": "subtitle"}.get(parts[-1])
             return self.json({"path": local_picker(kind)})
         if parts == ["api", "inspect-folder"]:
             body = self.object()
@@ -372,11 +429,27 @@ class Handler(BaseHTTPRequestHandler):
                     use_detected_timeline=bool(body.get("useTimeline", True)),
                 )
             return self.json(data)
+        if parts == ["api", "upload-video"]:
+            # Dropped video without an open timeline: keep it under data/uploads/<hash>/<original name>.
+            return self.json({"path": str(self.receive_upload(self.store.directory / "uploads", query, VIDEO, keep_name=True))})
+        if len(parts) == 5 and parts[0] == "api" and parts[2] == "export" and parts[4] in ("cancel", "reveal"):
+            project = self.project(parts[1])
+            self.object()
+            if parts[4] == "cancel":
+                return self.json(self.exports.cancel(project["id"], parts[3]))
+            reveal(self.exports.result(project["id"], parts[3]))
+            return self.json({"ok": True})
         if len(parts) != 3 or parts[0] != "api":
             raise FileNotFoundError
         project = self.project(parts[1])
         identifier = project["id"]
         kind = parts[2]
+        if kind == "upload-media":
+            if not project.get("manifest"):
+                raise ValueError("请先打开可编辑的剪辑时间线。")
+            from composition import media_directory
+            path = self.receive_upload(media_directory(project), query, VIDEO | AUDIO | IMAGES)
+            return self.json({"path": str(path)})
         if kind == "upload":
             data = self.body(MAX_IMAGE)
             path = self.store.save_asset(identifier, data, asset_type(data))
@@ -456,6 +529,19 @@ def progress_location(project):
     return {}
 
 
+def reveal(path):
+    """Show an export in the system file manager (only paths of finished exports reach here)."""
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select," + str(path)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(Path(path).parent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        raise ValueError("无法打开文件夹：" + str(error)) from error
+
+
 def read_state(library, identifier, after):
     state = library.store.read(identifier, after)
     project = library.project(state["project"])
@@ -525,7 +611,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     add_progress_parser(commands)
     run = commands.add_parser("serve")
-    run.add_argument("--port", type=int, default=8877)
+    run.add_argument("--port", type=int, default=8878)
     run.add_argument("--open", action="store_true")
     commands.add_parser("projects")
     create = commands.add_parser("create")
@@ -550,6 +636,9 @@ def main():
     export.add_argument("--filename")
     export.add_argument("--start", type=float)
     export.add_argument("--end", type=float)
+    export.add_argument("--resolution", choices=("source", "720", "1080", "1440", "2160"), default="source",
+                        help="短边像素：720/1080/1440/2160（4K），默认与时间线相同")
+    export.add_argument("--fps", default="source", help="输出帧率，默认与时间线相同")
     for name in ("status", "watch"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=name == "watch")
@@ -621,8 +710,10 @@ def main():
                 if not project.get("manifest"):
                     raise ValueError("请先将视频建立为剪辑工程。")
                 exports = ExportJobs(library)
-                options = {key: getattr(args, key) for key in ("format", "bitrate", "filename", "start", "end")
+                options = {key: getattr(args, key) for key in ("format", "bitrate", "filename", "start", "end", "resolution")
                            if getattr(args, key) is not None}
+                if args.fps != "source":
+                    options["fps"] = number(float(args.fps), "帧率", 1, 120)
                 job = exports.start(project, options)
                 while job["status"] in ("queued", "running"):
                     time.sleep(0.4)

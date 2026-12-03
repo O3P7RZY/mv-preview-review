@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import zipfile
@@ -17,6 +18,9 @@ SOUNDS = {".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
 SOURCE = {".html", ".js", ".mjs", ".css", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif",
           ".bmp", ".ttf", ".otf", ".woff", ".woff2", ".svg", ".bin"} | SOUNDS
 EXCLUDED = (".part.", ".partial.", ".tmp.", ".writing.", ".rendering.")
+_AUDIO_CACHE_LOCKS = tuple(threading.Lock() for _ in range(32))
+_AUDIO_RATE = 48000
+_FLAC_SAMPLE_MASK = (1 << 36) - 1
 
 
 def clean_path_input(value):
@@ -292,29 +296,68 @@ class Library:
         raise FileNotFoundError(key)
 
 
+def _flac_streaminfo(header):
+    if len(header) != 26 or header[:4] != b"fLaC" or header[4] & 0x7f or header[5:8] != b"\x00\x00\x22":
+        return None
+    return int.from_bytes(header[18:26], "big")
+
+
+def seekable_flac(path, source=None):
+    if source is None:
+        with path.open("rb") as stream:
+            header = stream.read(26)
+    else:
+        header = source[:26]
+    info = _flac_streaminfo(header)
+    return info is not None and bool(info & _FLAC_SAMPLE_MASK)
+
+
 def decoded_audio(store, path, source):
     tool = find_ffmpeg()
     if not tool:
         raise ValueError("此音频需要 FFmpeg 转为浏览器可读格式。")
+    fingerprint = None
     if source is None:
-        identity = hash_id(str(path), stamp(path))
+        fingerprint = stamp(path)
+        identity = hash_id("seekable-flac-v2", str(path), fingerprint)
     else:
-        identity = hashlib.sha256(source).hexdigest()[:20]
+        identity = hash_id("seekable-flac-v2", hashlib.sha256(source).hexdigest())
     destination = store.directory / "cache" / "audio" / (identity + ".flac")
-    if destination.is_file():
-        return destination
-    command = [tool, "-nostdin", "-hide_banner", "-loglevel", "error",
-               "-i", str(path) if source is None else "pipe:0", "-map", "0:a:0",
-               "-c:a", "flac", "-ar", "48000", "-f", "flac", "pipe:1"]
-    try:
-        result = subprocess.run(command, input=source, capture_output=True, timeout=55,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        raise ValueError("转换音频超时。") from None
-    if result.returncode or not result.stdout.startswith(b"fLaC"):
-        raise ValueError("无法读取音频。")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    store.atomic_bytes(destination, result.stdout)
+    lock = _AUDIO_CACHE_LOCKS[hash(destination) % len(_AUDIO_CACHE_LOCKS)]
+    with lock:
+        if destination.is_file():
+            return destination
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".decode-") as directory:
+            work = Path(directory)
+            original = path
+            if source is not None:
+                original = work / ("source" + path.suffix)
+                original.write_bytes(source)
+            converted = work / "audio.flac"
+            command = [tool, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+                       "-progress", "pipe:2", "-nostats", "-i", str(original), "-map", "0:a:0",
+                       "-af", f"aresample={_AUDIO_RATE},asetpts=N/SR/TB", "-c:a", "flac", "-compression_level", "4",
+                       "-f", "flac", "pipe:1"]
+            with converted.open("w+b") as output:
+                try:
+                    result = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, timeout=80,
+                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                except subprocess.TimeoutExpired:
+                    raise ValueError("转换音频超时。") from None
+                output.seek(0)
+                info = _flac_streaminfo(output.read(26))
+                times = re.findall(rb"^out_time_us=(\d+)\r?$", result.stderr, re.MULTILINE)
+                # With timestamps rebuilt from sample indexes at 48 kHz, one microsecond of
+                # progress rounding cannot change the recovered integer sample count.
+                samples = (int(times[-1]) * _AUDIO_RATE + 500_000) // 1_000_000 if times else 0
+                if result.returncode or info is None or not 1 <= samples <= _FLAC_SAMPLE_MASK:
+                    raise ValueError("音频解码失败，无法生成可定位的预览音轨。")
+                output.seek(18)
+                output.write(((info & ~_FLAC_SAMPLE_MASK) | samples).to_bytes(8, "big"))
+            if fingerprint is not None and stamp(path) != fingerprint:
+                raise ValueError("音频文件在转换期间发生变化，请重新播放。")
+            os.replace(converted, destination)
     return destination
 
 

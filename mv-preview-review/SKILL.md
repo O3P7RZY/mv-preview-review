@@ -40,4 +40,5 @@ description: 为 AI 视频创作从本地素材搭建可编辑的时间线。用
 ## 剪辑与导出
 
 - 用 `timeline --project 工程ID` 读取剪辑片段和拍点。操作当前时间线时，参考 [剪辑命令](references/timeline.md#剪辑命令)，提交前带上最近读取的 `revision`。剪辑操作会出现在 `status` 与 `watch` 的事件中。
-- 用户要求输出整条素材时间线时，用 `export --project 工程ID --format mp4 --bitrate 12000`。可用格式为 `mp4`、`mov` 和 `webm`，码率单位是 kbps。如果用户指定入点和出点，用 `--start` 与 `--end`，单位为秒。命令完成后检查 `status` 和 `path`。若还要让预览台收到版本，再按需要发布该输出。
+- 用户给了歌词或字幕文件时，用 `subtitles` 操作导入为字幕轨（见 [剪辑命令](references/timeline.md#剪辑命令)），不要手写一句一个文字图层。
+- 用户要求输出整条素材时间线时，用 `export --project 工程ID --format mp4 --bitrate 12000`；指定分辨率和帧率时加 `--resolution 2160 --fps 24` 这类参数。可用格式为 `mp4`、`mov` 和 `webm`，码率单位是 kbps。如果用户指定入点和出点，用 `--start` 与 `--end`，单位为秒。命令完成后检查 `status` 和 `path`。若还要让预览台收到版本，再按需要发布该输出。

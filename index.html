@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/editor.css">
   <link rel="stylesheet" href="/timeline-editor.css">
   <link rel="stylesheet" href="/collaboration-panel.css">
+  <link rel="stylesheet" href="/studio.css">
 </head>
 <body>
   <header class="topbar">
@@ -141,8 +142,12 @@
         <div class="timeline-actions">
           <button id="add-audio-clip" type="button">＋ 音频</button>
           <button id="add-video-clip" type="button">＋ 视频</button>
+          <button id="add-subtitle-track" type="button" title="导入 SRT / LRC 歌词或字幕，每句成为一段可拖动的文字">＋ 歌词/字幕</button>
           <button id="split-clip" type="button" title="在播放头位置切分选中片段" disabled>切分</button>
-          <button id="delete-clip" type="button" disabled>移除片段</button>
+          <button id="delete-clip" type="button" title="Delete 删除选中片段" aria-keyshortcuts="Delete" disabled>移除片段</button>
+          <button id="undo-timeline" type="button" title="Ctrl+Z 撤销时间线编辑" aria-keyshortcuts="Control+Z" disabled>撤销</button>
+          <button id="redo-timeline" type="button" title="Ctrl+Y 或 Ctrl+Shift+Z 重做时间线编辑" aria-keyshortcuts="Control+Y Control+Shift+Z" disabled>重做</button>
+          <button id="restore-timeline-audio" type="button" title="当前手动音轨或静音会盖过时间线音频" hidden>恢复时间线声音</button>
         </div>
         <label class="timeline-option">缩放
           <select id="timeline-zoom"><option value="1">适合宽度</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option><option value="16">16×</option></select>
@@ -152,11 +157,14 @@
         <label class="timeline-option">BPM <input id="beat-bpm" type="number" min="20" max="300" step="0.01" placeholder="可手填"></label>
         <label class="timeline-option">首拍（秒） <input id="beat-offset" type="number" step="0.001"></label>
         <button id="save-beats" type="button">应用拍点</button>
-        <button id="detect-beats" type="button" title="从选中音频估计节拍" disabled>检测节拍</button>
+        <button id="detect-beats" type="button" title="从选中的音频或视频估计节拍" disabled>检测节拍</button>
+        <button id="beat-double" type="button" class="compact" title="BPM 乘 2（检测结果慢了一倍时用）">×2</button>
+        <button id="beat-half" type="button" class="compact" title="BPM 除以 2（检测结果快了一倍时用）">÷2</button>
         <button id="toggle-marker" type="button">标记此帧</button>
         <button id="previous-beat" type="button" disabled>上一拍</button>
         <button id="next-beat" type="button" disabled>下一拍</button>
-        <label class="timeline-option"><input id="beat-snap" type="checkbox" checked> 吸附拍点</label>
+        <label class="timeline-option"><input id="clip-snap" type="checkbox"> 吸附片段边缘</label>
+        <label class="timeline-option"><input id="beat-snap" type="checkbox"> 吸附拍点</label>
         <span class="secondary" id="beat-count"></span>
       </div>
       <div class="timeline-scroll" id="timeline-scroll" tabindex="0" aria-label="播放头与媒体片段">
@@ -180,7 +188,7 @@
         </div>
         <button type="submit" class="primary">应用片段调整</button>
       </form>
-      <div class="timeline-status secondary" id="timeline-status" role="status">点击标尺定位，拖动片段调整起点。</div>
+      <div class="timeline-status secondary" id="timeline-status" role="status">拖动片段移动，拖动边缘修剪。按住 Alt 临时关闭吸附。</div>
     </section>
   </main>
 
@@ -370,7 +378,7 @@
     <form id="audio-form">
       <div class="dialog-title"><h2>预览音频</h2><button type="button" data-close="audio-dialog" aria-label="关闭">×</button></div>
       <label class="field">音频来源<select id="audio-mode">
-        <option value="auto">自动使用工程音轨</option><option value="file">选择本地音频文件</option><option value="mute">静音</option>
+        <option value="auto">使用工程音轨</option><option value="file">以本地文件替换工程音轨</option><option value="mute">静音</option>
       </select></label>
       <div class="field folder-field" id="audio-file-row" hidden>
         <label for="audio-path">音频文件</label>
@@ -411,7 +419,19 @@
     <form id="export-form">
       <div class="dialog-title"><h2>导出成片</h2><button type="button" data-close="export-dialog" aria-label="关闭">×</button></div>
       <p class="secondary">包含时间线中的视频、图片、字幕、音频和已保存的图层修改。</p>
+      <label class="field">预设<select id="export-preset">
+        <option value="source">与时间线相同 · MP4 · 16 Mbps</option>
+        <option value="hd">1080p · MP4 · 16 Mbps</option>
+        <option value="uhd24">4K · 24 fps · MP4 · 60 Mbps</option>
+        <option value="small">1080p · 30 fps · 小文件 6 Mbps</option>
+        <option value="web">720p · WebM · 网页预览</option>
+        <option value="custom">自定义</option>
+      </select></label>
       <label class="field">文件名<input id="export-name" type="text" maxlength="100" placeholder="留空时使用项目名称"></label>
+      <div class="field-grid">
+        <label class="field">分辨率<select id="export-resolution"><option value="source">与时间线相同</option><option value="720">720p</option><option value="1080">1080p</option><option value="1440">1440p</option><option value="2160">4K（2160p）</option></select></label>
+        <label class="field">帧率<select id="export-fps"><option value="source">与时间线相同</option><option>24</option><option>25</option><option>30</option><option>50</option><option>60</option></select></label>
+      </div>
       <div class="field-grid">
         <label class="field">格式<select id="export-format"><option value="mp4">MP4 · H.264</option><option value="mov">MOV · H.264</option><option value="webm">WebM · VP9</option></select></label>
         <label class="field">视频码率（kbps）<input id="export-bitrate" type="number" value="8000" min="100" max="120000" step="1" required></label>
@@ -420,9 +440,42 @@
       <progress id="export-progress" max="100" value="0" hidden></progress>
       <p class="secondary" id="export-result" role="status"></p>
       <div class="dialog-error" id="export-error" role="alert"></div>
-      <div class="dialog-actions"><button type="button" data-close="export-dialog">关闭</button><button type="submit" class="primary">开始导出</button></div>
+      <div class="dialog-actions">
+        <button type="button" id="export-reveal" hidden>打开所在文件夹</button>
+        <button type="button" data-close="export-dialog">关闭</button>
+        <button type="button" id="export-cancel" hidden>取消导出</button>
+        <button type="submit" id="export-submit" class="primary">开始导出</button>
+      </div>
     </form>
   </dialog>
+  <dialog id="subtitle-dialog">
+    <form id="subtitle-form">
+      <div class="dialog-title"><h2>导入歌词 / 字幕</h2><button type="button" data-close="subtitle-dialog" aria-label="关闭">×</button></div>
+      <p class="secondary">支持 SRT 和 LRC。每一句变成时间线最上方的一段文字，可以拖动、拖两端修剪，选中后按 <kbd>[</kbd> / <kbd>]</kbd> 把开头或结尾对齐播放头。也可以把字幕文件直接拖进窗口。</p>
+      <div class="field folder-field">
+        <label for="subtitle-path">字幕文件</label>
+        <div><input id="subtitle-path" required placeholder="选择或粘贴 .srt / .lrc 路径"><button id="browse-subtitle" type="button">浏览</button></div>
+      </div>
+      <div class="field-grid">
+        <label class="field">导入方式<select id="subtitle-mode"><option value="replace">替换之前导入的字幕</option><option value="append">追加到时间线</option><option value="clear">清除已导入的字幕</option></select></label>
+        <label class="field">整体偏移（秒）<input id="subtitle-offset" type="number" value="0" step="0.001"></label>
+      </div>
+      <label class="visibility"><input id="subtitle-skip-notes" type="checkbox" checked> 跳过只有方括号的标注行，例如 [人声采样]</label>
+      <p class="secondary" id="subtitle-existing"></p>
+      <div class="dialog-error" id="subtitle-error" role="alert"></div>
+      <div class="dialog-actions">
+        <button type="button" id="export-srt" title="把时间线上的全部文字片段（含预览里改过的字）存成 SRT">导出 SRT</button>
+        <button type="button" data-close="subtitle-dialog">取消</button>
+        <button type="submit" class="primary">导入</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-card">
+      <strong id="drop-title">松开即可导入</strong>
+      <span id="drop-hint"></span>
+    </div>
+  </div>
   <dialog id="editable-dialog">
     <form id="editable-form">
       <div class="dialog-title"><h2>新建剪辑工程</h2><button type="button" data-close="editable-dialog" aria-label="关闭">×</button></div>
