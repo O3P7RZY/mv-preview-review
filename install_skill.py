@@ -12,7 +12,8 @@ SOURCE = APP / NAME
 ENTRY = APP / "mv_review.py"
 LOCATOR = Path("references/local-runtime.json")
 FORMAT = "mv-preview-review-local-v1"
-SKILL_FILES = (Path("references/timeline.md"), Path("agents/openai.yaml"), Path("SKILL.md"))
+SKILL_FILES = (Path("references/timeline.md"), Path("references/collaboration.md"),
+               Path("agents/openai.yaml"), Path("SKILL.md"))
 PROJECT_ROOTS = {
     "claude": ".claude/skills",
     "agy": ".agents/skills",

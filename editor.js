@@ -1071,7 +1071,7 @@
     });
   }
 
-  function handoffPrompt(project, revision, note) {
+  function handoffPrompt(project, revision, note, progressWorkspace) {
     const command = ["-B", runtime.entry];
     if (runtime.dataDirectory) command.push("--data", runtime.dataDirectory);
     command.push("status", "--project", project);
@@ -1082,6 +1082,12 @@
       "请用本机 Python 执行以下参数（JSON 数组）读取当前状态。",
       JSON.stringify(command),
     ];
+    if (progressWorkspace) {
+      lines.push(
+        "这个工程有共享进度。协作时请先读取当前任务、负责人和最新版本。",
+        JSON.stringify(["-B", runtime.entry, "progress", "--workspace", progressWorkspace, "show"]),
+      );
+    }
     if (note) lines.push("本轮关注 " + note);
     return lines.join("\n");
   }
@@ -1392,7 +1398,7 @@
       const value = {...focus(), note: $("handoff-note").value.trim()};
       const result = await post(rest("handoff"), {focus: value, image: $("handoff-image").checked ? frameImage() : null});
       lastFocusKey = model.project.id + JSON.stringify(focus());
-      const prompt = handoffPrompt(model.project.id, result.revision, value.note);
+      const prompt = handoffPrompt(model.project.id, result.revision, value.note, result.progressWorkspace);
       $("copy-wrap").hidden = false;
       $("copy-text").value = prompt;
       $("copy-text").select();

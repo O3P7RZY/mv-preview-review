@@ -9,6 +9,7 @@
 - **逐帧审片**。前进或退回一帧、输入时间或帧号跳转、指定入点与出点循环。独立视频支持固定和可变帧率的帧索引。
 - **对比和调整画面**。修改字幕、替换图片、拖动图层、缩放、隐藏或还原。对已经合成的独立视频，可以添加字幕和图片叠加层。
 - **跟进与交接**。监看本地输出目录，收到新版时可以自动载入。交接包含当前帧、修改记录、素材路径和可选截图。
+- **多 Agent 协作**。从同一份 `mv_project.json` 查看谁在做哪些镜头、上游任务是否完成、候审产物和最新预览版本。
 - **音视频剪辑与成片导出**。切分、移动、循环音频，设置音量和淡入淡出，检测或手工标记拍点。预览中可插入或叠加视频，整条时间线可按目标码率渲染成 MP4、MOV 或 WebM。
 
 ## 启动
@@ -95,6 +96,57 @@ python -B .\mv_review.py create --assets "D:\视频素材\我的工程" --no-aut
 4. 点 **开始导出**。成片包含时间线中的视频、图片、字幕、音频和已保存的图层修改。完成后界面会显示文件路径，同名成片会自动编号。
 
 如果预览台安装在 Windows 的 `E:\output` 下，成片默认保存到 `E:\output`。其他安装位置默认使用数据目录的 `exports` 子目录，通常为仓库下的 `data/exports`。启动前设置 `MV_PREVIEW_EXPORT_DIR` 可指定其他输出目录。
+
+## 多 Agent 共用工程进度
+
+把同一个可写的视频工程目录交给参与分镜、字幕、混音或总剪的 Agent。目录根部的 `mv_project.json` 保存任务、负责人、依赖、状态、产物路径、备注和最新预览版本。用预览台仓库根目录里的 `mv_review.py` 执行下面的命令。
+
+### 1. 建立共享工程文件
+
+把 `$work` 改成已有的视频工程目录。首次运行 `init` 会在该目录创建 `mv_project.json`。已有进度文件时，用 `show` 读取并继续。用 `add` 登记任务。这里先登记字幕校对，再为总剪添加字幕依赖。
+
+```powershell
+$work = 'E:\output\我的视频工程'
+python -B .\mv_review.py progress --workspace $work init --name '我的视频工程'
+python -B .\mv_review.py progress --workspace $work add --id subtitles --title '校对字幕'
+python -B .\mv_review.py progress --workspace $work add --id final-cut --title '合入字幕并导出' --depends-on subtitles
+```
+
+### 2. 查看并领取任务
+
+每个 Agent 使用自己稳定且不同的 `--agent` 名称。先用 `show` 看负责人、依赖和当前版本，领取成功后再开工。依赖项须达到 `done`，同一任务一次由一位 Agent 领取。
+
+```powershell
+python -B .\mv_review.py progress --workspace $work show
+python -B .\mv_review.py progress --workspace $work claim --id subtitles --agent captions
+```
+
+### 3. 更新进度
+
+由任务负责人运行 `update`。尚在处理用 `doing`，受阻用 `blocked` 并写明缺件，有产物可复核用 `review`，达到交付要求后用 `done`。产物路径相对工程目录，`--output` 可重复填写。
+
+```powershell
+python -B .\mv_review.py progress --workspace $work update --id subtitles --agent captions --status review --output 'subtitles/zh.srt' --note '请复核 00:12–00:15 的断句'
+```
+
+### 4. 交接给下一位 Agent
+
+字幕复核完成后，负责人标记 `done`，总剪 Agent 就可以领取下游任务。需要把未完成的任务转给别人时，原负责人先用 `release` 退回待领状态，已登记的备注和产物会保留。接手者重新读取进度并用自己的名字领取。
+
+```powershell
+python -B .\mv_review.py progress --workspace $work update --id subtitles --agent captions --status done --note '已复核断句'
+python -B .\mv_review.py progress --workspace $work claim --id final-cut --agent editor
+```
+
+总剪 Agent 导出并确认预览文件已存在后，用 `version` 登记供下一位 Agent 查看。
+
+```powershell
+python -B .\mv_review.py progress --workspace $work version --agent editor --label '预览 v3' --path 'renders/preview-v3.mp4' --note '已合入校对后的字幕'
+```
+
+把共享工程路径、任务 ID 和复核重点交给接手的 Agent。工程素材根目录已有 `mv_project.json` 时，点击预览台的 **交接给 Agent → 保存并复制交接**，复制的提示会同时包含审片状态和读取共享进度的命令。时间线与渲染仍由 `mv_preview_timeline.json` 描述，逐帧审片和已保存的编辑可用 `status` 查看。
+
+多个 Agent 应指向同一份共享目录。释放任务、多机协作和版本发布的详细说明见 [多 Agent 视频协作](mv-preview-review/references/collaboration.md)。
 
 ## 在对话里接着做
 

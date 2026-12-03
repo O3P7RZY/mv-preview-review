@@ -19,6 +19,7 @@ from composition import (SAFE_ID, create_project, import_video_project, inspect_
                          manifest_revision, media_directory, number, read_manifest, save_manifest,
                          suggested_folder_name, validate_manifest)
 from library import SOUNDS, VIDEO, Library, build_clip, clean_path_input, decoded_audio, find_ffmpeg, frame_index, mime, still_frame
+from project_progress import PROGRESS_FILENAME, add_progress_parser, run_progress
 from renderer import renderer_response
 from review_store import Store, json_text
 from timeline_edit import TimelineConflict, analyze_audio, edit_timeline, timeline_state
@@ -431,12 +432,23 @@ class Handler(BaseHTTPRequestHandler):
                 path = self.store.save_asset(identifier, data, ".jpg", "frames")
                 focus = {**focus, "screenshot": str(path)}
             self.store.focus(identifier, focus, handoff=(kind == "handoff"))
-            return self.json(self.store.read(identifier))
+            state = self.store.read(identifier)
+            if kind == "handoff":
+                state.update(progress_location(project))
+            return self.json(state)
         raise FileNotFoundError
 
 
 def print_json(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def progress_location(project):
+    # The review API only reports where progress lives. Agents read it through the progress CLI.
+    file = Path(project["root"]) / PROGRESS_FILENAME
+    if file.is_file():
+        return {"progressFile": str(file), "progressWorkspace": str(file.parent)}
+    return {}
 
 
 def read_state(library, identifier, after):
@@ -447,6 +459,7 @@ def read_state(library, identifier, after):
         state["assetRoot"] = project["root"]
         state["manifest"] = project.get("manifest")
         state["renderer"] = str(Path(project["root"]) / project["entry"] / "MV渲染器.html") if project.get("entry") else None
+        state.update(progress_location(project))
     return state
 
 
@@ -505,6 +518,7 @@ def main():
     parser = argparse.ArgumentParser(description="MV 预览台与 Agent 交接")
     parser.add_argument("--data", type=Path, default=ROOT / "data", help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command", required=True)
+    add_progress_parser(commands)
     run = commands.add_parser("serve")
     run.add_argument("--port", type=int, default=8877)
     run.add_argument("--open", action="store_true")
@@ -548,8 +562,11 @@ def main():
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    library = Library(ROOT / "projects.json", Store(args.data))
     try:
+        if args.command == "progress":
+            print_json(run_progress(args))
+            return 0
+        library = Library(ROOT / "projects.json", Store(args.data))
         if args.command == "serve":
             if args.open and args.port:
                 url = f"http://127.0.0.1:{args.port}/"
