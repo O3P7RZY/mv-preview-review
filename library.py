@@ -12,11 +12,69 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 
-VIDEO = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+VIDEO = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 SOUNDS = {".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
 SOURCE = {".html", ".js", ".mjs", ".css", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif",
           ".bmp", ".ttf", ".otf", ".woff", ".woff2", ".svg", ".bin"} | SOUNDS
 EXCLUDED = (".part.", ".partial.", ".tmp.", ".writing.", ".rendering.")
+
+
+def clean_path_input(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    return text
+
+
+def _ffmpeg_works(executable):
+    if not executable:
+        return False
+    try:
+        result = subprocess.run([executable, "-version"], capture_output=True, timeout=5,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@lru_cache(maxsize=4)
+def _resolve_ffmpeg(path_env, override):
+    candidates = []
+    if override:
+        candidates.append(override)
+    which = shutil.which("ffmpeg")
+    if which:
+        candidates.append(which)
+    names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg",)
+    for directory in path_env.split(os.pathsep):
+        if not directory:
+            continue
+        for name in names:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate):
+                candidates.append(candidate)
+    seen = set()
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        if _ffmpeg_works(candidate):
+            return candidate
+    try:
+        import imageio_ffmpeg
+        fallback = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        fallback = None
+    if fallback and _ffmpeg_works(fallback):
+        return fallback
+    return None
+
+
+def find_ffmpeg():
+    return _resolve_ffmpeg(os.environ.get("PATH", ""), os.environ.get("MV_PREVIEW_FFMPEG", "").strip())
 
 
 def stamp(path):
@@ -31,7 +89,7 @@ def hash_id(*parts):
 def mime(path):
     return {".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
             ".webp": "image/webp", ".otf": "font/otf", ".ttf": "font/ttf",
-            ".m4v": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
+            ".m4v": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
             ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".m4a": "audio/mp4"}.get(
         Path(path).suffix.lower(), mimetypes.guess_type(str(path))[0] or "application/octet-stream")
 
@@ -58,9 +116,12 @@ def source_revision(project):
 
 
 def build_clip(path, label=None, start=None, note="", published=False):
-    path = Path(path).resolve(strict=True)
+    raw_path = clean_path_input(path) if isinstance(path, str) else path
+    if not raw_path:
+        raise ValueError("请选择本地视频文件。")
+    path = Path(raw_path).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower() not in VIDEO:
-        raise ValueError("请选择受支持的视频文件（MP4、MOV、WebM、M4V 或 MKV）。")
+        raise ValueError("请选择受支持的视频文件（MP4、MOV、WebM、M4V、MKV 或 AVI）。")
     info = path.stat()
     if not info.st_size:
         raise ValueError("视频文件大小为零。")
@@ -232,7 +293,7 @@ class Library:
 
 
 def decoded_audio(store, path, source):
-    tool = shutil.which("ffmpeg")
+    tool = find_ffmpeg()
     if not tool:
         raise ValueError("此音频需要 FFmpeg 转为浏览器可读格式。")
     if source is None:
@@ -259,7 +320,7 @@ def decoded_audio(store, path, source):
 
 @lru_cache(maxsize=32)
 def frame_index(path, fingerprint):
-    tool = shutil.which("ffmpeg")
+    tool = find_ffmpeg()
     if not tool:
         raise ValueError("系统找不到 FFmpeg。播放可用，逐帧需要 FFmpeg。")
     # With stream copy, framecrc gives the packet presentation timestamps without decoding the full clip.
@@ -306,7 +367,10 @@ def still_frame(path, fingerprint, index):
     numerator, denominator = frames["timebase"]
     time = frames["pts"][index] * numerator / denominator
     seek = max(0, time - min(0.00001, numerator / denominator / 4))
-    command = [shutil.which("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
+    tool = find_ffmpeg()
+    if not tool:
+        raise ValueError("系统找不到 FFmpeg，无法解码当前帧。")
+    command = [tool, "-nostdin", "-hide_banner", "-loglevel", "error",
                "-ss", f"{seek:.8f}", "-i", path, "-map", "0:v:0", "-an", "-frames:v", "1",
                "-c:v", "png", "-f", "image2pipe", "pipe:1"]
     try:

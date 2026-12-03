@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from composition import layer_path, number, read_manifest
-from library import stamp
+from library import find_ffmpeg, stamp
 
 
 SAMPLE_RATE = 48000
@@ -25,7 +25,7 @@ VIDEO_FORMATS = {
     "webm": ("libvpx-vp9", "libopus", ("-deadline", "good", "-cpu-used", "3")),
 }
 DEMUXERS = {
-    ".mp4": "mov", ".mov": "mov", ".m4v": "mov", ".webm": "matroska", ".mkv": "matroska",
+    ".mp4": "mov", ".mov": "mov", ".m4v": "mov", ".webm": "matroska", ".mkv": "matroska", ".avi": "avi",
     ".wav": "wav", ".flac": "flac", ".mp3": "mp3", ".m4a": "mov", ".aac": "aac",
     ".ogg": "ogg", ".opus": "ogg", ".png": "png_pipe", ".bmp": "bmp_pipe",
     ".jpg": "jpeg_pipe", ".jpeg": "jpeg_pipe", ".webp": "webp_pipe", ".gif": "gif",
@@ -455,7 +455,7 @@ class ExportJobs:
     def start(self, project, body):
         if not project.get("manifest"):
             raise ValueError("请在可编辑的素材时间线中导出。")
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             raise ValueError("找不到 FFmpeg。请安装后将 ffmpeg 添加到 PATH。")
         format_name = body.get("format", "mp4")

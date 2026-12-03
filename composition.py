@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from library import VIDEO, hash_id, stamp
+from library import VIDEO, build_clip, clean_path_input, find_ffmpeg, hash_id, stamp
 from review_store import json_text
 
 
@@ -16,6 +16,12 @@ SUPPORTED = {"image": IMAGES, "video": VIDEO, "audio": AUDIO}
 SAFE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 MANAGED_SOURCE = "@media/"
 MAX_TIMELINE = 86400
+FOLDER_TIMELINE_CANDIDATES = (
+    "mv_preview_timeline.json",
+    "timeline.json",
+    ".mv-preview/timeline.json",
+)
+GENERIC_FOLDER_NAMES = {"output", "out", "dist", "build", "render", "renders", "export", "exports"}
 
 
 def number(value, name, low, high):
@@ -27,7 +33,8 @@ def number(value, name, low, high):
 def path_inside(root, value):
     if not isinstance(value, str) or not value or len(value) > 2048:
         raise ValueError("素材路径无效。")
-    file = (root / value).resolve(strict=True)
+    normalized = value if value.startswith("\\\\") else value.replace("\\", "/")
+    file = (root / normalized).resolve(strict=True)
     if not file.is_relative_to(root) or not file.is_file():
         raise ValueError(f"素材需要放在选定目录内：{value}")
     return file
@@ -65,27 +72,92 @@ def validate_beats(value):
             "markers": sorted({round(number(at, "卡点时间", 0, MAX_TIMELINE), 6) for at in markers})}
 
 
-def duration(path, kind=None):
-    command = shutil.which("ffmpeg")
+def _probe_media_stderr(path, missing_message="自动安排视频或音频需要 FFmpeg，也可以在时间线 JSON 中指定出场长度。"):
+    command = find_ffmpeg()
     if not command:
-        raise ValueError("自动安排视频或音频需要 FFmpeg，也可以在时间线 JSON 中指定出场长度。")
+        raise ValueError(missing_message)
     args = [command, "-nostdin", "-hide_banner", "-protocol_whitelist", "file,pipe", "-i", str(path)]
     try:
         process = subprocess.run(args, capture_output=True, timeout=15,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as error:
-        raise ValueError(f"读取媒体时长超时：{path.name}") from error
-    match = re.search(rb"Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)", process.stderr)
+        raise ValueError(f"读取媒体信息超时：{path.name}") from error
+    return process.stderr
+
+
+def duration(path, kind=None):
+    stderr = _probe_media_stderr(path)
+    match = re.search(rb"Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
     if not match:
         raise ValueError(f"无法读取媒体时长：{path.name}")
     if kind in ("audio", "video"):
         stream_type = b": Audio:" if kind == "audio" else b": Video:"
         if not any(b"Stream #" in line and stream_type in line and b"(attached pic)" not in line
-                   for line in process.stderr.splitlines()):
+                   for line in stderr.splitlines()):
             label = "音轨" if kind == "audio" else "视频流"
             raise ValueError(f"素材中没有可用的{label}：{path.name}")
     hour, minute, second = map(float, match.groups())
     return 3600 * hour + 60 * minute + second
+
+
+def probe_video(path):
+    path = Path(path)
+    stderr = _probe_media_stderr(
+        path,
+        missing_message="直接建立剪辑工程需要 FFmpeg 读取视频时长与分辨率；也可改选「独立视频逐帧审片」直接打开。",
+    )
+    match = re.search(rb"Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    if not match:
+        raise ValueError(f"无法读取视频时长：{path.name}")
+    hour, minute, second = map(float, match.groups())
+    length = round(3600 * hour + 60 * minute + second, 6)
+    if not 0.001 <= length <= MAX_TIMELINE:
+        raise ValueError(f"视频时长无效或超过 24 小时：{path.name}")
+    lines = stderr.decode("utf-8", errors="replace").splitlines()
+    video_index = next(
+        (idx for idx, line in enumerate(lines)
+         if "Stream #" in line and ": Video:" in line and "(attached pic)" not in line),
+        None,
+    )
+    if video_index is None:
+        raise ValueError(f"素材中没有可用的视频流：{path.name}")
+    stream_line = lines[video_index]
+    details = stream_line.split(": Video:", 1)[1]
+    width = height = None
+    for token in details.split(","):
+        size = re.match(r"\s*(\d{2,5})x(\d{2,5})(?:\s+\[.*)?\s*\Z", token)
+        if size:
+            w, h = int(size.group(1)), int(size.group(2))
+            if w >= 64 and h >= 64:
+                width, height = w, h
+                break
+    rotation = 0.0
+    for follow in lines[video_index + 1:]:
+        if "Stream #" in follow or (follow and not follow[0].isspace()):
+            break
+        rot = re.search(r"displaymatrix:\s*rotation of\s*([+-]?\d+(?:\.\d+)?)", follow, re.I)
+        if not rot:
+            rot = re.search(r"\brotate\s*:\s*([+-]?\d+)", follow, re.I)
+        if rot:
+            rotation = float(rot.group(1))
+            break
+    if width and height and round(abs(rotation)) % 180 == 90:
+        width, height = height, width
+    if not width or not height:
+        width, height = 1920, 1080
+    elif max(width, height) > 4096:
+        scale = 4096 / max(width, height)
+        width = max(160, int(round(width * scale / 2)) * 2)
+        height = max(160, int(round(height * scale / 2)) * 2)
+    else:
+        width = max(160, min(4096, width))
+        height = max(160, min(4096, height))
+    fps_match = re.search(r"(\d+(?:\.\d+)?)\s+fps\b", details) or re.search(r"(\d+(?:\.\d+)?)\s+tbr\b", details)
+    fps = float(fps_match.group(1)) if fps_match else 30.0
+    if not 1 <= fps <= 120:
+        fps = 30.0
+    fps = int(round(fps)) if abs(fps - round(fps)) < 1e-4 else round(fps, 3)
+    return {"duration": length, "width": width, "height": height, "fps": fps}
 
 
 def auto_timeline(root, files, fps, width, height):
@@ -100,7 +172,8 @@ def auto_timeline(root, files, fps, width, height):
     layers = []
     counts = {}
     for value in files:
-        path = path_inside(root, value)
+        cleaned = clean_path_input(value)
+        path = path_inside(root, cleaned)
         extension = path.suffix.lower()
         kind = next((kind for kind, extensions in SUPPORTED.items() if extension in extensions), None)
         if kind is None:
@@ -237,20 +310,207 @@ def save_manifest(store, file, raw):
     store.atomic_bytes(file, (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
-def create_project(library, name, folder, files, fps, width, height, raw=None, identifier=None):
-    name = name.strip()
+def unique_project_id(library, prefix, *parts):
+    base = f"{prefix}-{hash_id(*parts)[:12]}"
+    if not library.project(base):
+        return base
+    for index in range(2, 1000):
+        candidate = f"{base}-{index}"
+        if len(candidate) <= 64 and not library.project(candidate):
+            return candidate
+    raise ValueError("同名工程过多，请换一个工程名称。")
+
+
+def suggested_folder_name(root):
+    name = root.name.strip()
+    if name.casefold() in GENERIC_FOLDER_NAMES and root.parent.name.strip():
+        return root.parent.name.strip()[:100]
+    return (name or str(root))[:100]
+
+
+def _manifest_summary(manifest):
+    counts = {"video": 0, "audio": 0, "image": 0, "text": 0}
+    for layer in manifest.get("layers", []):
+        kind = layer.get("kind")
+        if kind in counts:
+            counts[kind] += 1
+    parts = []
+    for kind, unit in (("video", "段视频"), ("image", "张图片"), ("text", "条字幕"), ("audio", "条音频")):
+        if counts[kind]:
+            parts.append(f"{counts[kind]} {unit}")
+    beats = manifest.get("beats") or {}
+    has_beats = bool(beats.get("bpm") or beats.get("markers"))
+    if has_beats:
+        parts.append("含节拍")
+    return counts, " · ".join(parts) or f"{len(manifest.get('layers', []))} 个图层", has_beats
+
+
+def find_folder_timeline(root):
+    first_error = None
+    for relative in FOLDER_TIMELINE_CANDIDATES:
+        candidate = (root / relative).resolve()
+        try:
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                continue
+            raw = json.loads(candidate.read_text(encoding="utf-8-sig"))
+            manifest = validate_manifest(root, raw)
+            return relative, manifest, None
+        except (OSError, ValueError) as exc:
+            if first_error is None:
+                first_error = (relative, str(exc))
+    return None, None, first_error
+
+
+def inspect_folder(folder):
+    cleaned = clean_path_input(folder)
+    if not cleaned:
+        return {"state": "empty"}
+    try:
+        root = Path(cleaned).expanduser().resolve(strict=True)
+    except OSError:
+        return {"state": "error", "error": "找不到该文件夹，请检查路径是否正确。"}
+    if not root.is_dir():
+        return {"state": "error", "error": "所选路径不是文件夹，请选择工程文件夹或素材文件夹。"}
+    media_counts = {"video": 0, "image": 0, "audio": 0}
+    try:
+        for entry in root.iterdir():
+            if not entry.is_file():
+                continue
+            ext = entry.suffix.lower()
+            if ext in VIDEO:
+                media_counts["video"] += 1
+            elif ext in IMAGES:
+                media_counts["image"] += 1
+            elif ext in AUDIO:
+                media_counts["audio"] += 1
+    except OSError as exc:
+        return {"state": "error", "error": f"无法读取文件夹内容：{exc}"}
+    suggested = suggested_folder_name(root)
+    relative, manifest, error = find_folder_timeline(root)
+    if manifest is not None:
+        counts, summary, has_beats = _manifest_summary(manifest)
+        return {
+            "state": "timeline",
+            "folder": str(root),
+            "timelineFile": relative,
+            "suggestedName": suggested,
+            "width": manifest["width"],
+            "height": manifest["height"],
+            "fps": manifest["fps"],
+            "duration": manifest["duration"],
+            "layerCount": len(manifest["layers"]),
+            "counts": counts,
+            "summary": summary,
+            "hasBeats": has_beats,
+            "mediaCounts": media_counts,
+        }
+    if error is not None:
+        return {
+            "state": "error",
+            "folder": str(root),
+            "timelineFile": error[0],
+            "suggestedName": suggested,
+            "error": f"检测到 {error[0]}，但时间线校验未通过：{error[1]}",
+            "mediaCounts": media_counts,
+        }
+    parts = []
+    for kind, unit in (("video", "个视频"), ("image", "张图片"), ("audio", "个音频")):
+        if media_counts[kind]:
+            parts.append(f"{media_counts[kind]} {unit}")
+    summary = " · ".join(parts)
+    return {
+        "state": "media",
+        "folder": str(root),
+        "suggestedName": suggested,
+        "mediaCounts": media_counts,
+        "summary": summary,
+    }
+
+
+def create_project(library, name, folder, files, fps, width, height, raw=None, identifier=None,
+                   use_detected_timeline=True):
+    cleaned_folder = clean_path_input(folder) if isinstance(folder, str) else folder
+    if not cleaned_folder:
+        raise ValueError("请选择工程文件夹或素材文件夹。")
+    root = Path(cleaned_folder).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("请选择工程文件夹或素材文件夹。")
+    name = (name or "").strip() or suggested_folder_name(root)
     if not 1 <= len(name) <= 100:
         raise ValueError("工程名称需要 1 至 100 个字。")
-    root = Path(folder).expanduser().resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError("请选择素材文件夹。")
-    identifier = identifier or "video-" + hash_id(name, str(root))[:12]
-    if not SAFE_ID.fullmatch(identifier) or library.project(identifier):
-        raise ValueError("工程 ID 格式无效或已经存在。")
-    manifest = validate_manifest(root, raw if raw is not None else auto_timeline(root, files, fps, width, height))
+    if identifier is not None:
+        if not SAFE_ID.fullmatch(identifier) or library.project(identifier):
+            raise ValueError("工程 ID 格式无效或已经存在。")
+    else:
+        identifier = unique_project_id(library, "video", name, str(root))
+    clean_files = [clean_path_input(item) for item in (files or []) if clean_path_input(item)]
+    if raw is not None:
+        manifest = validate_manifest(root, raw)
+    elif not clean_files and use_detected_timeline:
+        relative, detected, error = find_folder_timeline(root)
+        if detected is not None:
+            manifest = detected
+        elif error is not None:
+            raise ValueError(f"检测到工程时间线 {error[0]}，但校验未通过：{error[1]}")
+        else:
+            manifest = validate_manifest(root, auto_timeline(root, clean_files, fps, width, height))
+    else:
+        manifest = validate_manifest(root, auto_timeline(root, clean_files, fps, width, height))
     file = library.store.directory / "projects" / identifier / "timeline.json"
     project = {"id": identifier, "name": name, "root": str(root), "manifest": str(file),
                "fps": manifest["fps"], "watch": []}
     save_manifest(library.store, file, manifest)
     library.store.add_project(project)
     return project
+
+
+def import_video_project(library, video_path, name="", mode="timeline", identifier=None):
+    if mode not in ("timeline", "standalone"):
+        raise ValueError("请选择有效的打开方式（timeline 或 standalone）。")
+    cleaned = clean_path_input(video_path) if isinstance(video_path, str) else str(video_path)
+    if not cleaned:
+        raise ValueError("请先选择或粘贴本地视频文件路径。")
+    clip = build_clip(cleaned, published=True)
+    source = Path(clip["path"])
+    project_name = (name or "").strip() or source.stem[:100] or source.name[:100]
+    if not 1 <= len(project_name) <= 100:
+        raise ValueError("工程名称需要 1 至 100 个字。")
+    if mode == "timeline":
+        media = probe_video(source)
+        manifest = {
+            "schema": 1,
+            "width": media["width"],
+            "height": media["height"],
+            "fps": media["fps"],
+            "duration": media["duration"],
+            "layers": [{
+                "id": "base-video",
+                "name": source.stem[:240],
+                "kind": "video",
+                "src": source.name,
+                "start": 0,
+                "end": media["duration"],
+            }],
+        }
+        with library.lock:
+            project = create_project(library, project_name, source.parent, [], None, None, None,
+                                     raw=manifest, identifier=identifier, use_detected_timeline=False)
+        return {**project, "mode": "timeline", "media": {"path": str(source), **media}}
+    media = None
+    try:
+        media = probe_video(source)
+    except ValueError:
+        media = None
+    fps = media["fps"] if media else 30
+    with library.lock:
+        if identifier is not None:
+            if not SAFE_ID.fullmatch(identifier) or library.project(identifier):
+                raise ValueError("工程 ID 格式无效或已经存在。")
+            project_id = identifier
+        else:
+            project_id = unique_project_id(library, "clip", project_name, str(source))
+        project = {"id": project_id, "name": project_name, "root": str(source.parent),
+                   "fps": fps, "watch": []}
+        library.store.add_project(project)
+        library.store.publish(project_id, clip)
+    return {**project, "mode": "standalone", "clip": clip, "media": {"path": str(source), **(media or {})}}

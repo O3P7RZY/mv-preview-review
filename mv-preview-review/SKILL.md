@@ -21,10 +21,14 @@ description: 为 AI 视频创作从本地素材路径搭建可编辑的时间线
 
 ## 搭建预览和交付下一版
 
-- 素材按顺序预览时，用 `create --name 工程名称 --assets 素材目录 --file 路径1 --file 路径2`。可重复给 `--file`，路径相对素材目录或为它下面的绝对路径。省略 `--file` 时，按文件名顺序排素材目录顶层的图像和视频。
-- 需要精确出场时间、图层叠放、配乐或字幕时，按 [时间线格式](references/timeline.md) 生成 JSON，然后使用 `create --name 工程名称 --assets 素材目录 --timeline JSON路径`。用 `serve --open` 打开本机预览台。
+- **推荐工作流（自包含 AI 工程文件夹）**：当为用户生成视频或分镜素材时，创建一个自包含的**工程文件夹**，把视频、图片、音轨等素材放在该文件夹（或其子目录，如 `stems/`、`shots/`、`assets/`）内，并在文件夹根目录写出规范时间线文件 **`mv_preview_timeline.json`**（按 [时间线格式](references/timeline.md) 编写；`timeline.json` 与 `.mv-preview/timeline.json` 也可自动识别）。所有图层的 `src` 优先使用相对该工程文件夹的 POSIX 路径（如 `"stems/配音.wav"`），保证整个文件夹可移动、可直接分享。用户只需在 MV 预览台点击 **＋ 新建工程** 并选中该工程文件夹，预览台就会自动识别并导入完整的多轨时间线。
+- 也可以用 CLI 直接创建工程：
+  - 工程文件夹已含 `mv_preview_timeline.json` / `timeline.json` 时，运行 `create --assets 工程文件夹 [--name 工程名称]` 即可自动读取该时间线。
+  - 需要导入单个本地视频时，运行 `create --video 视频路径 [--name 工程名称] [--mode timeline|standalone]`。
+  - 普通素材按顺序预览时，用 `create --name 工程名称 --assets 素材目录 --file 路径1 --file 路径2`。可重复给 `--file`，路径相对素材目录或为它下面的绝对路径。省略 `--file` 且目录无时间线 JSON 时，按文件名顺序排素材目录顶层的图像和视频。
+  - 需要显式指定外部时间线 JSON 时，用 `create --name 工程名称 --assets 素材目录 --timeline JSON路径`。用 `serve --open` 打开本机预览台。
 - 交付下一版时，同一工程用 `publish --project 工程ID --timeline 新时间线.json`，或 `publish --project 工程ID --file 下一版.mp4 --label 版本名 --start 片段项目起秒数 --note 本次改动`。`--start` 可在知道全片对应位置时填写。开启跟随后，预览台接收新版并尽量保留项目时间。
-- 完成交付时，给用户已发布的版本和适合复核的时间点或帧号。编辑器的修改记录和素材路径可用来驱动下一版制作，按此次任务授权决定需要更新的工程文件。
+- 完成交付时，给用户工程文件夹路径（含 `mv_preview_timeline.json`）、已发布的版本以及适合复核的时间点或帧号。编辑器的修改记录和素材路径可用来驱动下一版制作，按此次任务授权决定需要更新的工程文件。
 
 ## 剪辑与导出
 

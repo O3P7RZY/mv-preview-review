@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -14,9 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from composition import (SAFE_ID, create_project, layer_path, manifest_revision, media_directory, number, read_manifest,
-                         save_manifest, validate_manifest)
-from library import SOUNDS, VIDEO, Library, build_clip, decoded_audio, frame_index, mime, still_frame
+from composition import (SAFE_ID, create_project, import_video_project, inspect_folder, layer_path,
+                         manifest_revision, media_directory, number, read_manifest, save_manifest,
+                         suggested_folder_name, validate_manifest)
+from library import SOUNDS, VIDEO, Library, build_clip, clean_path_input, decoded_audio, find_ffmpeg, frame_index, mime, still_frame
 from renderer import renderer_response
 from review_store import Store, json_text
 from timeline_edit import TimelineConflict, analyze_audio, edit_timeline, timeline_state
@@ -85,22 +87,36 @@ def validated_fields(store, project, values):
     return clean
 
 
-def local_picker(kind=None):
-    import tkinter as tk
-    from tkinter import filedialog
+_PICKER_LOCK = threading.Lock()
 
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    try:
-        if kind:
-            label, extensions = ("音频", SOUNDS) if kind == "audio" else ("视频", VIDEO)
-            return filedialog.askopenfilename(parent=root, title=f"选择本地{label}",
-                                              filetypes=[(f"{label}文件", tuple("*" + ext for ext in sorted(extensions))),
-                                                         ("所有文件", "*.*")])
-        return filedialog.askdirectory(parent=root, mustexist=True, title="选择素材或版本文件夹")
-    finally:
-        root.destroy()
+
+def local_picker(kind=None):
+    with _PICKER_LOCK:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError as exc:
+            raise ValueError("当前 Python 环境无法打开系统文件选择窗口，请直接粘贴完整路径。") from exc
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            try:
+                if kind:
+                    label, extensions = ("音频", SOUNDS) if kind == "audio" else ("视频", VIDEO)
+                    selected = filedialog.askopenfilename(
+                        parent=root,
+                        title=f"选择本地{label}",
+                        filetypes=[(f"{label}文件", tuple("*" + ext for ext in sorted(extensions))),
+                                   ("所有文件", "*.*")],
+                    )
+                else:
+                    selected = filedialog.askdirectory(parent=root, mustexist=True, title="选择工程、素材或版本文件夹")
+            finally:
+                root.destroy()
+        except Exception as exc:
+            raise ValueError("无法打开系统文件选择窗口，请直接粘贴完整路径。") from exc
+        return str(Path(selected)) if selected else ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -234,6 +250,8 @@ class Handler(BaseHTTPRequestHandler):
                          "root": project.get("root"), "manifest": project.get("manifest")}
                         for project in self.library.projects()]
             return self.json(projects)
+        if parts == ["api", "inspect-folder"]:
+            return self.json(inspect_folder(query.get("folder", [""])[0]))
         if len(parts) >= 3 and parts[0] == "api":
             project = self.project(parts[1])
             kind = parts[2]
@@ -314,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
         raise FileNotFoundError
 
     def serve_sound(self, path, data):
-        if path.suffix.lower() == ".flac" or not shutil.which("ffmpeg"):
+        if path.suffix.lower() == ".flac" or not find_ffmpeg():
             return self.content(data, mime(path)) if data is not None else self.file(path)
         return self.file(decoded_audio(self.store, path, data))
 
@@ -329,11 +347,26 @@ class Handler(BaseHTTPRequestHandler):
             self.object()
             kind = {"pick-audio": "audio", "pick-video": "video"}.get(parts[-1])
             return self.json({"path": local_picker(kind)})
+        if parts == ["api", "inspect-folder"]:
+            body = self.object()
+            return self.json(inspect_folder(body.get("folder", "")))
+        if parts == ["api", "projects", "import-video"]:
+            body = self.object()
+            data = import_video_project(
+                self.library,
+                body.get("path", ""),
+                name=body.get("name", ""),
+                mode=body.get("mode", "timeline"),
+            )
+            return self.json(data)
         if parts == ["api", "create"]:
             body = self.object()
             with self.library.lock:
-                data = create_project(self.library, body.get("name", ""), body["folder"], body.get("files", []),
-                                      body.get("fps", 30), body.get("width", 1920), body.get("height", 1080))
+                data = create_project(
+                    self.library, body.get("name", ""), body.get("folder", ""), body.get("files", []),
+                    body.get("fps", 30), body.get("width", 1920), body.get("height", 1080),
+                    use_detected_timeline=bool(body.get("useTimeline", True)),
+                )
             return self.json(data)
         if len(parts) != 3 or parts[0] != "api":
             raise FileNotFoundError
@@ -357,20 +390,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请选择音频模式。")
             path = None
             if mode == "file":
-                supplied = body.get("path")
-                if not isinstance(supplied, str) or not supplied.strip():
+                supplied = clean_path_input(body.get("path"))
+                if not supplied:
                     raise ValueError("请选择本地音频文件。")
                 file = Path(supplied).expanduser().resolve(strict=True)
                 if not file.is_file() or file.suffix.lower() not in SOUNDS:
                     raise ValueError("请选择 WAV、FLAC、MP3、M4A 等音频文件。")
-                if file.suffix.lower() != ".flac" and shutil.which("ffmpeg"):
+                if file.suffix.lower() != ".flac" and find_ffmpeg():
                     decoded_audio(self.store, file, None)
                 path = str(file)
             choice = {"mode": mode, "path": path}
             self.store.set_audio(identifier, choice)
             return self.json(choice)
         if kind == "watch":
-            folder = Path(body["folder"]).expanduser().resolve(strict=True)
+            folder_input = clean_path_input(body.get("folder"))
+            if not folder_input:
+                raise ValueError("请选择文件夹。")
+            folder = Path(folder_input).expanduser().resolve(strict=True)
             if not folder.is_dir():
                 raise ValueError("请选择文件夹。")
             self.store.add_watch(identifier, folder)
@@ -475,8 +511,11 @@ def main():
     commands.add_parser("projects")
     create = commands.add_parser("create")
     create.add_argument("--project")
-    create.add_argument("--name", required=True)
-    create.add_argument("--assets", required=True)
+    create.add_argument("--name")
+    create.add_argument("--assets")
+    create.add_argument("--video")
+    create.add_argument("--mode", choices=("timeline", "standalone"), default="timeline")
+    create.add_argument("--no-auto-timeline", action="store_true")
     create.add_argument("--file", action="append", default=[])
     create.add_argument("--timeline", type=Path)
     create.add_argument("--fps", type=float, default=30)
@@ -526,9 +565,22 @@ def main():
         elif args.command == "projects":
             print_json(library.projects())
         elif args.command == "create":
-            raw = json.loads(args.timeline.read_text(encoding="utf-8-sig")) if args.timeline else None
-            print_json(create_project(library, args.name, args.assets, args.file, args.fps, args.width, args.height,
-                                      raw=raw, identifier=args.project))
+            if args.video:
+                if args.assets or args.file or args.timeline:
+                    raise ValueError("使用 --video 直接导入单个视频时，无需同时指定 --assets、--file 或 --timeline。")
+                print_json(import_video_project(
+                    library, args.video, name=args.name or "", mode=args.mode, identifier=args.project
+                ))
+            else:
+                if not args.assets:
+                    raise ValueError("请提供 --assets 工程/素材文件夹，或使用 --video 直接导入本地视频。")
+                raw = json.loads(args.timeline.read_text(encoding="utf-8-sig")) if args.timeline else None
+                folder_input = clean_path_input(args.assets)
+                default_name = suggested_folder_name(Path(folder_input).expanduser().resolve()) if folder_input else ""
+                print_json(create_project(
+                    library, args.name or default_name, args.assets, args.file, args.fps, args.width, args.height,
+                    raw=raw, identifier=args.project, use_detected_timeline=not args.no_auto_timeline,
+                ))
         else:
             project = library.project(args.project)
             if args.project and project is None:
@@ -567,7 +619,7 @@ def main():
                 if args.file:
                     start = number(args.start, "项目时间", -86400, 86400) if args.start is not None else None
                     clip = build_clip(args.file, args.label, start, args.note, published=True)
-                    if shutil.which("ffmpeg"):
+                    if find_ffmpeg():
                         frame_index(clip["path"], clip["stamp"])
                     library.store.publish(args.project, clip)
                     print_json(clip)

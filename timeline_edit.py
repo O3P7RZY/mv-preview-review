@@ -9,7 +9,7 @@ from pathlib import Path
 from beat_analysis import analyze_audio as analyze_audio
 from composition import (MANAGED_SOURCE, MAX_TIMELINE, SUPPORTED, duration, layer_path,
                          media_directory, number, save_manifest, validate_beats, validate_manifest)
-from library import hash_id, stamp
+from library import clean_path_input, hash_id, stamp
 
 
 class TimelineConflict(ValueError):
@@ -112,10 +112,10 @@ def _add(manifest, project, body):
     if kind not in ("audio", "video"):
         raise ValueError("请选择音频或视频素材。")
     root = Path(project["root"]).resolve()
-    supplied = body.get("path")
-    if not isinstance(supplied, str) or not supplied.strip():
+    supplied = clean_path_input(body.get("path"))
+    if not supplied:
         raise ValueError("请选择素材文件。")
-    supplied = (root / Path(supplied.strip()).expanduser()).resolve(strict=True)
+    supplied = (root / Path(supplied).expanduser()).resolve(strict=True)
     if not supplied.is_file() or supplied.suffix.lower() not in SUPPORTED[kind]:
         raise ValueError("文件格式与音频或视频类型不符。")
     at = _time(number(body.get("at", 0), "添加位置", 0, MAX_TIMELINE))

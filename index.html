@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>MV 预览台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2315372f' stroke='%23316658' stroke-width='2'/%3E%3Cpath d='M12 9.5L23.5 16 12 22.5z' fill='%2370dbbf'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/editor.css">
   <link rel="stylesheet" href="/timeline-editor.css">
 </head>
@@ -13,6 +14,7 @@
     <div class="project-switch">
       <label for="project" class="sr-only">当前工程</label>
       <select id="project"></select>
+      <button id="import-video" type="button" class="accent">＋ 导入视频</button>
       <button id="new-project" type="button">＋ 新建工程</button>
     </div>
     <div class="top-actions">
@@ -55,6 +57,15 @@
           <canvas id="inspection" aria-label="解码的停帧" hidden></canvas>
           <canvas id="overlay" aria-label="预览叠加图层"></canvas>
           <div id="stage-hint" role="status">正在加载工程…</div>
+          <div id="empty-welcome" class="empty-welcome" hidden>
+            <div class="empty-welcome-icon" aria-hidden="true">▸</div>
+            <p class="empty-welcome-title">开始预览或剪辑你的视频</p>
+            <p class="empty-welcome-desc">可直接导入单个本地视频立刻打开，或从素材文件夹新建多素材工程。</p>
+            <div class="empty-welcome-actions">
+              <button id="empty-import-video" type="button" class="primary">＋ 导入视频</button>
+              <button id="empty-new-project" type="button">＋ 新建工程</button>
+            </div>
+          </div>
           <div id="drag-hint" hidden>拖动画面移动选中图层</div>
         </div>
       </div>
@@ -180,19 +191,77 @@
   <dialog id="create-dialog">
     <form id="create-form">
       <div class="dialog-title"><h2>新建预览工程</h2><button type="button" data-close="create-dialog" aria-label="关闭">×</button></div>
-      <label class="field">工程名称<input id="create-name" required maxlength="100" placeholder="例如 新片预览"></label>
-      <div class="field folder-field">
-        <label for="asset-folder">素材文件夹</label>
-        <div><input id="asset-folder" required placeholder="粘贴完整路径"><button id="browse-assets" type="button">浏览</button></div>
+      <div class="dialog-switch-hint">
+        <span>只想导入单个视频？</span>
+        <button id="switch-to-import-video" type="button" class="link-button">点这里直接导入视频</button>
       </div>
-      <label class="field">素材顺序 <span class="secondary">选填，每行一个路径</span><textarea id="asset-files" rows="3" placeholder="片段01.mp4&#10;海报.png&#10;配乐.wav"></textarea></label>
-      <p class="dialog-hint">留空时按文件名顺序使用文件夹里的图片和视频。图片默认显示 3 秒。</p>
-      <div class="field-grid">
+      <label class="field">工程名称 <span class="secondary">选填，选文件夹后自动填入</span><input id="create-name" maxlength="100" placeholder="留空时自动取文件夹名称"></label>
+      <div class="field folder-field">
+        <label for="asset-folder">工程 / 素材文件夹</label>
+        <div><input id="asset-folder" required placeholder="选择或粘贴 AI 生成的工程文件夹 / 素材文件夹路径"><button id="browse-assets" type="button">浏览</button></div>
+      </div>
+      <div id="folder-detect-banner" class="folder-detect-banner" data-state="idle" hidden>
+        <div class="folder-detect-main">
+          <span class="folder-detect-icon" aria-hidden="true">✦</span>
+          <div class="folder-detect-copy">
+            <strong id="folder-detect-title"></strong>
+            <small id="folder-detect-meta"></small>
+          </div>
+        </div>
+        <label id="use-detected-timeline-wrap" class="folder-detect-toggle" hidden>
+          <input id="use-detected-timeline" type="checkbox" checked>
+          <span>使用此时间线文件</span>
+        </label>
+      </div>
+      <label class="field" id="asset-files-field">素材顺序 <span class="secondary">选填，每行一个路径</span><textarea id="asset-files" rows="3" placeholder="片段01.mp4&#10;海报.png&#10;配乐.wav"></textarea></label>
+      <p class="dialog-hint" id="create-folder-hint">含 mv_preview_timeline.json 或 timeline.json 时会自动导入完整时间线；否则按文件名顺序加载顶层图片和视频（图片默认 3 秒）。</p>
+      <div class="field-grid" id="create-media-options">
         <label class="field">画幅<select id="aspect-select"><option value="1920,1080">横版 16:9</option><option value="1080,1920">竖版 9:16</option><option value="1080,1080">方形 1:1</option></select></label>
         <label class="field">帧率<select id="create-fps"><option>24</option><option>25</option><option selected>30</option><option>50</option><option>60</option></select></label>
       </div>
       <div class="dialog-error" id="create-error" role="alert"></div>
       <div class="dialog-actions"><button type="button" data-close="create-dialog">取消</button><button type="submit" class="primary">创建并预览</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="import-video-dialog">
+    <form id="import-video-form">
+      <div class="dialog-title"><h2>直接导入视频</h2><button type="button" data-close="import-video-dialog" aria-label="关闭">×</button></div>
+      <div class="field folder-field">
+        <label for="import-video-path">视频文件</label>
+        <div>
+          <input id="import-video-path" required placeholder="选择本地视频，或粘贴完整路径（自动去除引号）" autocomplete="off">
+          <button id="import-video-browse" type="button">浏览视频文件</button>
+        </div>
+      </div>
+      <label class="field">工程名称 <span class="secondary">选填，默认采用视频文件名</span><input id="import-video-name" maxlength="100" placeholder="留空时自动填入视频文件名"></label>
+      <fieldset class="import-mode-fieldset">
+        <legend>打开方式</legend>
+        <div class="import-mode-group" role="radiogroup" aria-label="打开方式">
+          <label class="import-mode-card is-selected" data-mode="timeline">
+            <input type="radio" name="import-mode" id="import-mode-timeline" value="timeline" checked>
+            <span class="import-mode-body">
+              <span class="import-mode-head">
+                <strong>直接建剪辑工程</strong>
+                <span class="import-mode-badge">推荐</span>
+              </span>
+              <small>自动读取分辨率、帧率与时长作为底层轨道，立即可加音频、检测节拍、切分与导出成片。</small>
+            </span>
+          </label>
+          <label class="import-mode-card" data-mode="standalone">
+            <input type="radio" name="import-mode" id="import-mode-standalone" value="standalone">
+            <span class="import-mode-body">
+              <span class="import-mode-head">
+                <strong>独立视频逐帧审片</strong>
+              </span>
+              <small>直接载入成片进行逐帧检查、叠加字幕/图片与交接给 Agent，随时可一键转为剪辑工程。</small>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+      <p class="dialog-hint" id="import-video-hint">支持 MP4、MOV、WebM、MKV、M4V、AVI。不会移动或修改原始视频文件。</p>
+      <div class="dialog-error" id="import-video-error" role="alert"></div>
+      <div class="dialog-actions"><button type="button" data-close="import-video-dialog">取消</button><button id="import-video-submit" type="submit" class="primary">导入并打开</button></div>
     </form>
   </dialog>
 

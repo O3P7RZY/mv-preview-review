@@ -7,7 +7,7 @@ from functools import lru_cache
 from statistics import median
 
 from composition import layer_path, read_manifest
-from library import stamp
+from library import find_ffmpeg, stamp
 
 
 SAMPLE_RATE = 8000
@@ -18,7 +18,7 @@ MAX_ANALYSIS = 1800
 
 @lru_cache(maxsize=12)
 def _source_envelope(path, version, start, length):
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise ValueError("生成波形和识别节拍需要 FFmpeg。")
     args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",

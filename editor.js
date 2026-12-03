@@ -43,6 +43,21 @@
       String(Math.floor(ms / 1000) % 60).padStart(2, "0") + "." + String(ms % 1000).padStart(3, "0");
   }
 
+  function stripPathQuotes(value) {
+    let text = String(value || "").trim();
+    while (text.length >= 2 && ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))) {
+      text = text.slice(1, -1).trim();
+    }
+    return text;
+  }
+
+  function fileStem(path) {
+    const clean = stripPathQuotes(path).replace(/[\\/]+$/, "");
+    const base = clean.split(/[\\/]/).pop() || "";
+    const dot = base.lastIndexOf(".");
+    return (dot > 0 ? base.slice(0, dot) : base).slice(0, 100);
+  }
+
   async function api(path, options) {
     const response = await fetch(path, options);
     const body = await response.json();
@@ -182,17 +197,21 @@
     $("project").replaceChildren(...model.projects.map(item => new Option(item.name, item.id)));
     const saved = preferred || localStorage.getItem("mvProject") || "hydrogen";
     const initial = model.projects.find(item => item.id === saved) || model.projects[0];
-    if (initial) await openProject(initial);
-    else {
-      stageHint("新建工程，选择素材文件夹开始预览。");
+    if (initial) {
+      $("empty-welcome").hidden = true;
+      await openProject(initial);
+    } else {
+      stageHint("");
+      $("empty-welcome").hidden = false;
       $("watch-folder").disabled = true;
       sync("已连接");
-      status("等待新建工程");
+      status("可直接导入视频或新建工程");
     }
   }
 
   async function openProject(project) {
     if (!project) return;
+    $("empty-welcome").hidden = true;
     await flushEdits();
     clearTimeout(focusTimer);
     const token = ++model.generation;
@@ -1068,10 +1087,194 @@
   }
 
   function bindButtons() {
+    let importNameTouched = false;
+    let createNameTouched = false;
+    let folderInspectTimer;
+    let folderInspectToken = 0;
+    let folderInspectResult = null;
+
+    function syncImportModeCards() {
+      for (const card of document.querySelectorAll(".import-mode-card")) {
+        const radio = card.querySelector('input[type="radio"]');
+        card.classList.toggle("is-selected", Boolean(radio?.checked));
+      }
+    }
+
+    function syncImportVideoName() {
+      if (importNameTouched && $("import-video-name").value.trim()) return;
+      const stem = fileStem($("import-video-path").value);
+      if (stem) $("import-video-name").value = stem;
+    }
+
+    function openImportVideoDialog() {
+      pause();
+      $("import-video-form").reset();
+      importNameTouched = false;
+      $("import-video-error").textContent = "";
+      syncImportModeCards();
+      $("import-video-dialog").showModal();
+      $("import-video-path").focus();
+    }
+
+    function syncCreateOptionsDisabled() {
+      const usingTimeline = folderInspectResult?.state === "timeline" && $("use-detected-timeline").checked;
+      $("asset-files").disabled = usingTimeline;
+      $("aspect-select").disabled = usingTimeline;
+      $("create-fps").disabled = usingTimeline;
+      $("asset-files-field").classList.toggle("is-muted", usingTimeline);
+      $("create-media-options").classList.toggle("is-muted", usingTimeline);
+    }
+
+    function renderFolderDetect(info) {
+      folderInspectResult = info;
+      const banner = $("folder-detect-banner");
+      const toggleWrap = $("use-detected-timeline-wrap");
+      if (!info || info.state === "empty") {
+        banner.hidden = true;
+        banner.dataset.state = "idle";
+        toggleWrap.hidden = true;
+        syncCreateOptionsDisabled();
+        return;
+      }
+      banner.hidden = false;
+      banner.dataset.state = info.state;
+      if (info.state === "timeline") {
+        $("folder-detect-title").textContent = "已识别工程时间线：" + info.timelineFile;
+        $("folder-detect-meta").textContent = timecode(info.duration) + " · " + info.fps + " fps · " +
+          info.width + "×" + info.height + " · " + info.summary + " — 将直接导入完整时间线";
+        toggleWrap.hidden = false;
+        if (info.suggestedName && (!createNameTouched || !$("create-name").value.trim())) {
+          $("create-name").value = info.suggestedName;
+        }
+      } else if (info.state === "media") {
+        $("folder-detect-title").textContent = "未检测到时间线 JSON";
+        $("folder-detect-meta").textContent = info.summary ?
+          "检测到 " + info.summary + " — 将按文件名顺序加载顶层图片/视频" :
+          "当前文件夹顶层暂无图片或视频，可在下方手动填写素材路径";
+        toggleWrap.hidden = true;
+        if (info.suggestedName && (!createNameTouched || !$("create-name").value.trim())) {
+          $("create-name").value = info.suggestedName;
+        }
+      } else {
+        $("folder-detect-title").textContent = info.timelineFile ? "时间线校验未通过" : "无法识别文件夹";
+        $("folder-detect-meta").textContent = info.error || "请检查路径是否正确。";
+        toggleWrap.hidden = true;
+      }
+      syncCreateOptionsDisabled();
+    }
+
+    async function inspectCreateFolder() {
+      clearTimeout(folderInspectTimer);
+      const folder = stripPathQuotes($("asset-folder").value);
+      const token = ++folderInspectToken;
+      if (!folder) {
+        renderFolderDetect(null);
+        return;
+      }
+      try {
+        const info = await post("/api/inspect-folder", {folder});
+        if (token !== folderInspectToken) return;
+        renderFolderDetect(info);
+      } catch (_error) {
+        if (token !== folderInspectToken) return;
+        renderFolderDetect(null);
+      }
+    }
+
+    function openCreateDialog() {
+      pause();
+      $("create-form").reset();
+      $("create-error").textContent = "";
+      $("use-detected-timeline").checked = true;
+      createNameTouched = false;
+      folderInspectToken++;
+      renderFolderDetect(null);
+      $("create-dialog").showModal();
+      $("asset-folder").focus();
+    }
+
     $("project").addEventListener("change", () => fileAction(() =>
       openProject(model.projects.find(item => item.id === $("project").value))));
     $("rescan").addEventListener("click", () => fileAction(() => refreshLibrary(true)));
-    $("new-project").onclick = () => $("create-dialog").showModal();
+    $("import-video").onclick = openImportVideoDialog;
+    $("empty-import-video").onclick = openImportVideoDialog;
+    $("empty-new-project").onclick = openCreateDialog;
+    $("new-project").onclick = openCreateDialog;
+    $("switch-to-import-video").onclick = () => {
+      $("create-dialog").close();
+      openImportVideoDialog();
+    };
+    $("import-video-path").addEventListener("input", () => {
+      const raw = $("import-video-path").value;
+      const cleaned = stripPathQuotes(raw);
+      if (cleaned !== raw && /^["'].*["']$/.test(raw.trim())) $("import-video-path").value = cleaned;
+      syncImportVideoName();
+    });
+    for (const eventName of ["change", "blur"]) {
+      $("import-video-path").addEventListener(eventName, () => {
+        $("import-video-path").value = stripPathQuotes($("import-video-path").value);
+        syncImportVideoName();
+      });
+    }
+    $("import-video-name").addEventListener("input", () => {
+      importNameTouched = Boolean($("import-video-name").value.trim());
+    });
+    for (const radio of document.querySelectorAll('input[name="import-mode"]')) {
+      radio.addEventListener("change", syncImportModeCards);
+    }
+    $("import-video-browse").onclick = async () => {
+      $("import-video-browse").disabled = true;
+      $("import-video-error").textContent = "";
+      try {
+        const result = await post("/api/pick-video", {});
+        if (result.path) {
+          $("import-video-path").value = stripPathQuotes(result.path);
+          syncImportVideoName();
+        }
+      } catch (error) {
+        $("import-video-error").textContent = error.message;
+      } finally {
+        $("import-video-browse").disabled = false;
+      }
+    };
+    bindForm("import-video", async () => {
+      const path = stripPathQuotes($("import-video-path").value);
+      if (!path) throw new Error("请先选择或粘贴本地视频文件路径。");
+      $("import-video-path").value = path;
+      const mode = document.querySelector('input[name="import-mode"]:checked')?.value || "timeline";
+      const name = $("import-video-name").value.trim();
+      const submit = $("import-video-submit");
+      const label = submit.textContent;
+      submit.textContent = "正在导入…";
+      try {
+        const result = await post("/api/projects/import-video", {path, name, mode});
+        $("import-video-dialog").close();
+        $("import-video-form").reset();
+        importNameTouched = false;
+        syncImportModeCards();
+        await readProjects(result.id);
+        status("已导入视频 · " + result.name, true);
+      } finally {
+        submit.textContent = label;
+      }
+    });
+    $("create-name").addEventListener("input", () => {
+      createNameTouched = Boolean($("create-name").value.trim());
+    });
+    $("use-detected-timeline").addEventListener("change", syncCreateOptionsDisabled);
+    $("asset-folder").addEventListener("input", () => {
+      const raw = $("asset-folder").value;
+      const cleaned = stripPathQuotes(raw);
+      if (cleaned !== raw && /^["'].*["']$/.test(raw.trim())) $("asset-folder").value = cleaned;
+      clearTimeout(folderInspectTimer);
+      folderInspectTimer = setTimeout(() => { inspectCreateFolder(); }, 220);
+    });
+    for (const eventName of ["change", "blur"]) {
+      $("asset-folder").addEventListener(eventName, () => {
+        $("asset-folder").value = stripPathQuotes($("asset-folder").value);
+        inspectCreateFolder();
+      });
+    }
     $("watch-folder").onclick = () => {
       $("watched-paths").textContent = (model.library?.watch || []).join("\n");
       $("watch-dialog").showModal();
@@ -1119,20 +1322,37 @@
         $(button).disabled = true;
         try {
           const result = await post("/api/pick-directory", {});
-          if (result.path) $(field).value = result.path;
+          if (result.path) {
+            $(field).value = stripPathQuotes(result.path);
+            if (field === "asset-folder") await inspectCreateFolder();
+          }
         } finally {
           $(button).disabled = false;
         }
       });
     }
     bindForm("create", async () => {
+      const folder = stripPathQuotes($("asset-folder").value);
+      $("asset-folder").value = folder;
+      const useTimeline = folderInspectResult?.state === "timeline" ? $("use-detected-timeline").checked : true;
+      const files = useTimeline && folderInspectResult?.state === "timeline" ? [] :
+        $("asset-files").value.split("\n").map(file => stripPathQuotes(file)).filter(Boolean);
       const [width, height] = $("aspect-select").value.split(",").map(Number);
-      const result = await post("/api/create", {name: $("create-name").value.trim(), folder: $("asset-folder").value.trim(),
-        fps: Number($("create-fps").value), width, height,
-        files: $("asset-files").value.split("\n").map(file => file.trim()).filter(Boolean)});
+      const result = await post("/api/create", {
+        name: $("create-name").value.trim(),
+        folder,
+        fps: Number($("create-fps").value),
+        width,
+        height,
+        files,
+        useTimeline,
+      });
       $("create-dialog").close();
       $("create-form").reset();
+      createNameTouched = false;
+      renderFolderDetect(null);
       await readProjects(result.id);
+      status("已创建工程 · " + result.name, true);
     });
     bindForm("watch", async () => {
       await post(rest("watch"), {folder: $("watch-path").value.trim()});
