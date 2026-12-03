@@ -14,6 +14,16 @@
 
 ## 启动
 
+### Windows 便携版（x64）
+
+1. 打开 [v0.1.0 Release](https://github.com/O3P7RZY/mv-preview-review/releases/tag/v0.1.0)，在 **Assets** 中找到 `MV-Preview-Windows-x64-v0.1.0.zip` 后下载。若附件列表暂时没有该文件，可按下文从源码启动。
+2. 将整个 ZIP 解压到有写入权限的文件夹，双击解压目录里的 **启动MV预览台.bat**。支持 Windows 10 22H2 或 Windows 11 的 x64 电脑，包内已有 Python、Tcl/Tk 和 FFmpeg，无需另外安装。
+3. 预览台会在默认浏览器打开。若没有自动打开，复制启动窗口里显示的 `http://127.0.0.1:端口/` 地址到浏览器。使用期间请保留启动窗口，关闭该窗口即可停止预览台。项目状态保存在解压目录的 `data` 文件夹中。
+
+包内的 `licenses/ffmpeg/` 提供随附 FFmpeg 的许可证、源码和构建资料。
+
+### 从源码启动
+
 下载或克隆本仓库的 `main` 分支后，在 Windows 双击**仓库根目录**的 `启动MV预览台.bat`。需要 Python 3.10 或更新版本。预览台会在浏览器打开 `http://127.0.0.1:8878/`。
 
 也可以在仓库根目录用 PowerShell 启动。
